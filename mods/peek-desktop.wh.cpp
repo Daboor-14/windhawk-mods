@@ -150,6 +150,9 @@ ULONGLONG g_activateTime = 0;
 bool g_hasLastClick = false;
 POINT g_lastClickPoint{};
 ULONGLONG g_lastClickTime = 0;
+// Whether the last click toggled the peek, so the second half of the
+// same double-click can be ignored.
+bool g_lastClickFired = false;
 
 // Every window actually subclassed, so unload cleanup doesn't depend
 // on the desktop window layout (which changed as recently as Windows
@@ -266,6 +269,13 @@ bool IsFullscreenAtDown(HWND foreground,
         return true;
     }
     if (!foreground || !IsWindow(foreground) || IsShellWindow(foreground)) {
+        return false;
+    }
+    // An ordinary maximized window with a title bar isn't full-screen,
+    // even when it covers the whole monitor because the taskbar is set
+    // to auto-hide.
+    if (IsZoomed(foreground) &&
+        (GetWindowLongW(foreground, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) {
         return false;
     }
     RECT rect;
@@ -434,47 +444,58 @@ bool BeyondDragThreshold(POINT a, POINT b) {
 // A button-down on empty space has completed. Decide whether it was a
 // click (not a marquee drag) and whether it should toggle the peek.
 void FinishPendingClick() {
-    PendingDown pending;
-    bool fire = false;
-    {
-        pending = g_pendingDown;
-        g_pendingDown.active = false;
-        if (pending.active) {
-            bool isSecondClick = pending.isDoubleClickEvent;
-            if (!isSecondClick && g_hasLastClick &&
-                pending.downTime - g_lastClickTime <=
-                    (ULONGLONG)GetDoubleClickTime() &&
-                abs(pending.screenPoint.x - g_lastClickPoint.x) <=
-                    GetSystemMetrics(SM_CXDOUBLECLK) &&
-                abs(pending.screenPoint.y - g_lastClickPoint.y) <=
-                    GetSystemMetrics(SM_CYDOUBLECLK)) {
-                isSecondClick = true;
-            }
-            if (isSecondClick) {
-                g_hasLastClick = false;
-            } else {
-                g_hasLastClick = true;
-                g_lastClickPoint = pending.screenPoint;
-                g_lastClickTime = pending.downTime;
-            }
-            if (g_peeking) {
-                fire = true;  // any empty-space click ends the peek
-            } else if (g_settings.requireDoubleClick) {
-                fire = isSecondClick;
-            } else {
-                // Suppress the second half of a double-click so it
-                // doesn't immediately undo the peek.
-                fire = !isSecondClick;
-            }
-        }
-    }
-    if (!pending.active || !fire) {
+    PendingDown pending = g_pendingDown;
+    g_pendingDown.active = false;
+    if (!pending.active) {
         return;
     }
+
     POINT cursor;
     if (!GetCursorPos(&cursor) ||
         BeyondDragThreshold(cursor, pending.screenPoint)) {
-        return;  // marquee drag, not a click
+        // Marquee drag, not a click. It isn't half of a double-click
+        // either.
+        g_hasLastClick = false;
+        return;
+    }
+
+    bool isSecondClick = pending.isDoubleClickEvent;
+    if (!isSecondClick && g_hasLastClick &&
+        pending.downTime - g_lastClickTime <=
+            (ULONGLONG)GetDoubleClickTime() &&
+        abs(pending.screenPoint.x - g_lastClickPoint.x) <=
+            GetSystemMetrics(SM_CXDOUBLECLK) &&
+        abs(pending.screenPoint.y - g_lastClickPoint.y) <=
+            GetSystemMetrics(SM_CYDOUBLECLK)) {
+        isSecondClick = true;
+    }
+
+    bool fire;
+    if (isSecondClick && g_lastClickFired) {
+        // The first half of this double-click already started or
+        // ended the peek; the second half must not undo (or redo) it.
+        // g_peeking can't be used for this: the worker may have
+        // flipped it in between the two clicks.
+        fire = false;
+    } else if (g_peeking) {
+        fire = true;  // any empty-space click ends the peek
+    } else if (g_settings.requireDoubleClick) {
+        fire = isSecondClick;
+    } else {
+        fire = !isSecondClick;
+    }
+
+    if (isSecondClick) {
+        g_hasLastClick = false;
+    } else {
+        g_hasLastClick = true;
+        g_lastClickPoint = pending.screenPoint;
+        g_lastClickTime = pending.downTime;
+    }
+    g_lastClickFired = fire;
+
+    if (!fire) {
+        return;
     }
     PostThreadMessageW(g_workerThreadId, WM_PEEK_TOGGLE,
                        (WPARAM)pending.quns,
@@ -494,6 +515,9 @@ LRESULT CALLBACK DesktopSubclassProc(HWND hwnd, UINT msg, WPARAM wParam,
         }
         g_activateTime = GetTickCount64();
     } else if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
+        // Drop any earlier button-down whose button-up never reached
+        // us, so a later WM_LBUTTONUP can't finish it.
+        g_pendingDown.active = false;
         // Modifier+click is a selection gesture; leave it alone.
         bool modifierHeld = GetKeyState(VK_CONTROL) < 0 ||
                             GetKeyState(VK_SHIFT) < 0 ||
