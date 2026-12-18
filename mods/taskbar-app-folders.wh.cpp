@@ -146,6 +146,9 @@ to the old one.
   started through a launcher (some games and chat apps) may not get a dot.
 - Everything the mod does, like reading folders and icons, runs on its own
   thread, so a slow disk never freezes the taskbar.
+- With an auto-hiding taskbar (also with mods like **Taskbar auto-hide when
+  maximized**), the taskbar stays up while a folder is open, and hides
+  again after it closes.
 - Only Windows 10 64-bit and Windows 11 are supported.
 
 ## Similar mods
@@ -486,6 +489,10 @@ int g_openAfterReload = 0;
 POINT g_reopenAnchor = {};
 bool g_reopenHasAnchor = false;
 bool g_exitRequested = false;
+
+// While a folder is open, the auto-hidden taskbar on its monitor stays up
+// (set by the UI thread, read on the taskbar's thread).
+std::atomic<HMONITOR> g_keepTaskbarMonitor{nullptr};
 
 // Menus and dialogs run their own message loops. A reload or exit that
 // arrives during one waits until it's closed, because the folders it
@@ -1438,6 +1445,7 @@ void UpdatePinnedShortcuts(std::vector<std::wstring>& keepIcons) {
                     if (SaveShortcut(link, path)) {
                         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW,
                                        path.c_str(), nullptr);
+                        Wh_Log(L"Updated the pinned %s", path.c_str());
                         changed = true;
                     } else {
                         Wh_Log(L"Couldn't update the pinned %s", path.c_str());
@@ -3397,6 +3405,7 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam,
             KillTimer(hwnd, kOutsideClickTimerId);
             if (g_popup.hwnd == hwnd) {
                 g_popup = PopupState();
+                g_keepTaskbarMonitor = nullptr;
             }
             return 0;
     }
@@ -3625,6 +3634,7 @@ void ShowPopup(int index, bool reopen = false) {
     g_popup.light = IsLightTheme();
     g_popup.pos = {x, y};
     g_popup.anchor = anchor;
+    g_keepTaskbarMonitor = monitor;
     g_popup.layout = layout;
     if (g_settings.showRunning || g_settings.switchToRunning) {
         g_popup.running = FindOpenWindows(folder);
@@ -3969,6 +3979,11 @@ void BuildFolders() {
                     INVALID_FILE_ATTRIBUTES ||
                 WriteFileBytes(iconPath, ico)) {
                 folder->iconPath = iconPath;
+                Wh_Log(L"Folder %d: %s style, %d apps, tile %s", i + 1,
+                       g_settings.buttonStyle == ButtonStyle::Wide
+                           ? L"big and small"
+                           : L"grid",
+                       static_cast<int>(folder->items.size()), fileName);
             } else {
                 Wh_Log(L"Couldn't write %s", iconPath.c_str());
             }
@@ -4246,6 +4261,32 @@ BOOL WINAPI CreateProcessInternalW_Hook(
         lpCurrentDirectory, lpStartupInfo, lpProcessInformation, hNewToken);
 }
 
+// ---------------------------------------------------------------------------
+// Keeping an auto-hidden taskbar up while a folder is open
+// ---------------------------------------------------------------------------
+//
+// With auto-hide on (or a mod like "Taskbar auto-hide when maximized"), the
+// taskbar hides as soon as the folder takes the focus, which leaves the
+// folder floating. Explorer hides the taskbar from a timer on the taskbar
+// window; skip its ticks while a folder is open on that monitor.
+
+constexpr UINT_PTR kTaskbarHideTimerId = 2;
+
+using DispatchMessageW_t = decltype(&DispatchMessageW);
+DispatchMessageW_t DispatchMessageW_Original;
+
+LRESULT WINAPI DispatchMessageW_Hook(const MSG* msg) {
+    if (msg && msg->message == WM_TIMER &&
+        msg->wParam == kTaskbarHideTimerId) {
+        HMONITOR keep = g_keepTaskbarMonitor;
+        if (keep && IsTaskbarWindow(msg->hwnd) &&
+            MonitorFromWindow(msg->hwnd, MONITOR_DEFAULTTONEAREST) == keep) {
+            return 0;
+        }
+    }
+    return DispatchMessageW_Original(msg);
+}
+
 }  // namespace
 
 BOOL Wh_ModInit() {
@@ -4265,6 +4306,13 @@ BOOL Wh_ModInit() {
                 reinterpret_cast<void**>(&CreateProcessInternalW_Original))) {
             Wh_Log(L"Couldn't hook CreateProcessInternalW");
         }
+    }
+
+    if (!Wh_SetFunctionHook(
+            reinterpret_cast<void*>(DispatchMessageW),
+            reinterpret_cast<void*>(DispatchMessageW_Hook),
+            reinterpret_cast<void**>(&DispatchMessageW_Original))) {
+        Wh_Log(L"Couldn't hook DispatchMessageW");
     }
 
     g_readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
