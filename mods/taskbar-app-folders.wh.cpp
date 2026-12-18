@@ -91,10 +91,11 @@ to the old one.
 ## Looks
 
 - **Folder button style:**
-  - **Square** shows up to nine small app icons in a rounded square (four
-    on a small taskbar), like a phone folder.
-  - **Big and small** shows the first app large and the next five small
-    around it.
+  - **Big and small** (the default) looks like a category in a phone's App
+    Library: the first three apps big, and the next four small together in
+    the fourth corner.
+  - **A grid of small icons** shows up to nine apps in a rounded square
+    (four on a small taskbar).
 - **Open folder background:** frosted glass blurs whatever is behind the
   folder when it opens. Solid uses a plain color.
 - **Opening animation:** grow out of the taskbar, fade in, or none. The
@@ -110,9 +111,13 @@ to the old one.
   it and clicking switches to its window, like the taskbar does.
   **Shift+click** or **middle-click** opens a new window instead, and
   **Ctrl+Shift+click** opens it as administrator.
-- **Right-click an app** for Open (or Switch to), Open new window, Run as
-  administrator, Open file location, Add apps and, for apps from the folder
-  on disk, Remove from folder.
+- **Right-click an app** for the same menu File Explorer shows for it (Open,
+  Run as administrator, Open file location, Pin to Start, Properties,
+  Uninstall for Store apps and so on). Shift+right-click adds the extra
+  commands, like in File Explorer. Above it are **Switch to** and **Open
+  new window** when the app is open, and below it **Add apps** and, for
+  apps from the folder on disk, **Remove from folder**. On Windows 11 it's
+  the full classic menu, the one behind "Show more options".
 - **Arrow keys**, **Enter**, **Page Up**, **Page Down**, **Home** and
   **End** work while a folder is open.
 - A big folder that doesn't fit on the screen scrolls with the mouse wheel.
@@ -185,11 +190,11 @@ on Windows 10, and each folder can sit anywhere between your pinned apps.
   $options:
   - pinned: Shortcuts you pin to the taskbar (recommended)
   - window: Buttons the mod adds by itself (they look like open apps)
-- buttonStyle: square
+- buttonStyle: wide
   $name: Folder button style
   $options:
-  - square: Square, a grid of small icons
-  - wide: Big and small icons
+  - wide: Big and small icons, like a phone's App Library
+  - square: A grid of small icons
 - background: glass
   $name: Open folder background
   $options:
@@ -345,7 +350,7 @@ struct Settings {
     int iconSize = 48;
     Theme theme = Theme::Auto;
     bool pinned = true;  // Pinned shortcuts instead of the mod's own buttons.
-    ButtonStyle buttonStyle = ButtonStyle::Square;
+    ButtonStyle buttonStyle = ButtonStyle::Wide;
     bool glass = true;
     Animation animation = Animation::Zoom;
     bool showSearch = true;
@@ -819,15 +824,17 @@ void DrawItemIcon(Gdiplus::Graphics& g, const Folder& folder, int index,
 
 void FillTileBackground(Gdiplus::Graphics& g, const Gdiplus::RectF& r,
                         float radius, bool light) {
+    // A soft see-through tile, like a phone's folder: a little darker than
+    // a light taskbar, a little lighter than a dark one.
     Gdiplus::GraphicsPath path;
     AddRoundRect(path, r, radius);
-    Gdiplus::SolidBrush bg(light ? Gdiplus::Color(84, 0, 0, 0)
-                                 : Gdiplus::Color(110, 255, 255, 255));
+    Gdiplus::SolidBrush bg(light ? Gdiplus::Color(34, 0, 0, 0)
+                                 : Gdiplus::Color(64, 255, 255, 255));
     g.FillPath(&bg, &path);
     if (std::min(r.Width, r.Height) >= 32) {
-        Gdiplus::Pen border(light ? Gdiplus::Color(60, 0, 0, 0)
-                                  : Gdiplus::Color(90, 255, 255, 255),
-                            std::max(1.0f, r.Height / 64.0f));
+        Gdiplus::Pen border(light ? Gdiplus::Color(22, 0, 0, 0)
+                                  : Gdiplus::Color(36, 255, 255, 255),
+                            std::max(1.0f, r.Height / 96.0f));
         g.DrawPath(&border, &path);
     }
 }
@@ -836,8 +843,9 @@ void FillTileBackground(Gdiplus::Graphics& g, const Gdiplus::RectF& r,
 // draws every button icon square.
 //
 // Square style: a grid of small icons, 3x3 (2x2 when tiny).
-// Wide style, squeezed into a square: the first app big in the top-left
-// corner and the next five small around it.
+// Big and small style, squeezed into a square like a category of a phone's
+// App Library: three big icons, and four small ones together in the fourth
+// corner (just four big ones when tiny).
 void DrawTile(Gdiplus::Graphics& g, const Folder& folder, float x, float y,
               float size, bool light) {
     SetQuality(g);
@@ -857,15 +865,24 @@ void DrawTile(Gdiplus::Graphics& g, const Folder& folder, float x, float y,
         return;
     }
 
-    float pad = size * 0.12f;
-    float gap = size * 0.05f;
-    float cell = (size - 2 * pad - 2 * gap) / 3;
-    DrawItemIcon(g, folder, 0, x + pad, y + pad, cell * 2 + gap);
-    // Right column, top to bottom, then the bottom row, right to left.
-    const int slots[5][2] = {{2, 0}, {2, 1}, {2, 2}, {1, 2}, {0, 2}};
-    for (int i = 0; i < 5; i++) {
-        DrawItemIcon(g, folder, i + 1, x + pad + slots[i][0] * (cell + gap),
-                     y + pad + slots[i][1] * (cell + gap), cell);
+    float pad = size * 0.11f;
+    float gap = size * 0.07f;
+    float big = (size - 2 * pad - gap) / 2;
+    auto cellX = [&](int col) { return x + pad + col * (big + gap); };
+    auto cellY = [&](int row) { return y + pad + row * (big + gap); };
+    bool tiny = size < 24 || folder.items.size() <= 4;
+    int bigCount = tiny ? 4 : 3;
+    for (int i = 0; i < bigCount; i++) {
+        DrawItemIcon(g, folder, i, cellX(i % 2), cellY(i / 2), big);
+    }
+    if (tiny) {
+        return;
+    }
+    float smallGap = big * 0.14f;
+    float small = (big - smallGap) / 2;
+    for (int i = 0; i < 4; i++) {
+        DrawItemIcon(g, folder, 3 + i, cellX(1) + (i % 2) * (small + smallGap),
+                     cellY(1) + (i / 2) * (small + smallGap), small);
     }
 }
 
@@ -2808,6 +2825,49 @@ void ShowFolderMenu(POINT screenPt) {
     }
 }
 
+// The shell's context menu while it's open, for its submenus that draw
+// themselves (Send to, Open with...).
+IContextMenu2* g_shellMenu2 = nullptr;
+IContextMenu3* g_shellMenu3 = nullptr;
+
+bool HandleShellMenuMessage(UINT msg, WPARAM wParam, LPARAM lParam,
+                            LRESULT* result) {
+    if (msg != WM_INITMENUPOPUP && msg != WM_DRAWITEM &&
+        msg != WM_MEASUREITEM && msg != WM_MENUCHAR) {
+        return false;
+    }
+    *result = 0;
+    if (g_shellMenu3) {
+        return SUCCEEDED(
+            g_shellMenu3->HandleMenuMsg2(msg, wParam, lParam, result));
+    }
+    if (g_shellMenu2 && msg != WM_MENUCHAR) {
+        return SUCCEEDED(g_shellMenu2->HandleMenuMsg(msg, wParam, lParam));
+    }
+    return false;
+}
+
+// The same right-click menu File Explorer shows for the item.
+IContextMenu* GetShellMenu(const Item& item, HWND owner) {
+    if (!item.pidl || item.isUrl) {
+        return nullptr;
+    }
+    IShellFolder* parent = nullptr;
+    PCUITEMID_CHILD child = nullptr;
+    if (FAILED(SHBindToParent(item.pidl, IID_PPV_ARGS(&parent), &child)) ||
+        !parent) {
+        return nullptr;
+    }
+    IContextMenu* menu = nullptr;
+    if (FAILED(parent->GetUIObjectOf(owner, 1, &child, IID_IContextMenu,
+                                     nullptr,
+                                     reinterpret_cast<void**>(&menu)))) {
+        menu = nullptr;
+    }
+    parent->Release();
+    return menu;
+}
+
 void ShowItemMenu(int index, POINT screenPt) {
     if (!PopupFolderValid()) {
         return;
@@ -2828,37 +2888,116 @@ void ShowItemMenu(int index, POINT screenPt) {
         kRemove,
         kAdd,
     };
+    // Windows' own menu for the item, with the folder's commands around it:
+    // switching to the open app on top, adding and removing apps below.
+    // Without it (web links, missing apps), a short menu of the mod's own.
+    constexpr UINT kShellFirst = 0x100;
+    constexpr UINT kShellLast = 0x7FFF;
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, kOpen, open ? L"Switch to" : L"Open");
+    IContextMenu* shellMenu = GetShellMenu(item, g_popup.hwnd);
+    bool hasShellItems = false;
     if (open) {
+        AppendMenuW(menu, MF_STRING, kOpen, L"Switch to");
         AppendMenuW(menu, MF_STRING, kOpenNew, L"Open new window");
+        SetMenuDefaultItem(menu, kOpen, FALSE);
     }
-    if (!item.isUrl) {
-        AppendMenuW(menu, MF_STRING, kRunAsAdmin, L"Run as administrator");
+    if (shellMenu) {
+        if (open) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
+        UINT flags = CMF_NORMAL | CMF_EXPLORE;
+        if (GetKeyState(VK_SHIFT) & 0x8000) {
+            flags |= CMF_EXTENDEDVERBS;
+        }
+        HRESULT hr = shellMenu->QueryContextMenu(
+            menu, GetMenuItemCount(menu), kShellFirst, kShellLast, flags);
+        hasShellItems = SUCCEEDED(hr) && HRESULT_CODE(hr) > 0;
+        if (open) {
+            // The app is open, so "Switch to" is what a click does.
+            SetMenuDefaultItem(menu, kOpen, FALSE);
+        }
     }
-    bool hasLocation = item.pidl && !item.isUrl &&
-                       PathFileExistsW(item.target.c_str());
-    if (hasLocation) {
-        AppendMenuW(menu, MF_STRING, kOpenLocation, L"Open file location");
+    if (!hasShellItems) {
+        if (shellMenu) {
+            shellMenu->Release();
+            shellMenu = nullptr;
+        }
+        if (!open) {
+            AppendMenuW(menu, MF_STRING, kOpen, L"Open");
+            SetMenuDefaultItem(menu, kOpen, FALSE);
+        }
+        if (!item.isUrl) {
+            AppendMenuW(menu, MF_STRING, kRunAsAdmin, L"Run as administrator");
+        }
+        bool hasLocation = item.pidl && !item.isUrl &&
+                           PathFileExistsW(item.target.c_str());
+        if (hasLocation) {
+            AppendMenuW(menu, MF_STRING, kOpenLocation, L"Open file location");
+        }
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (!item.diskPath.empty()) {
         AppendMenuW(menu, MF_STRING, kRemove, L"Remove from folder");
     }
     AppendMenuW(menu, MF_STRING, kAdd, L"Add apps...");
-    SetMenuDefaultItem(menu, kOpen, FALSE);
 
     int command;
     {
         // A reload or exit waits until the menu is closed, so the folder
         // and the item stay valid.
         ModalScope modal;
+        if (shellMenu) {
+            shellMenu->QueryInterface(IID_PPV_ARGS(&g_shellMenu3));
+            if (!g_shellMenu3) {
+                shellMenu->QueryInterface(IID_PPV_ARGS(&g_shellMenu2));
+            }
+        }
         command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                  screenPt.x, screenPt.y, 0, g_popup.hwnd,
                                  nullptr);
+        if (g_shellMenu3) {
+            g_shellMenu3->Release();
+            g_shellMenu3 = nullptr;
+        }
+        if (g_shellMenu2) {
+            g_shellMenu2->Release();
+            g_shellMenu2 = nullptr;
+        }
+
+        if (shellMenu && command >= static_cast<int>(kShellFirst) &&
+            !g_exitRequested) {
+            // One of Windows' commands. Close the folder first: most of them
+            // open a window or a dialog, which would close it anyway.
+            HWND owner = g_controlWindow;
+            ClosePopup();
+            CMINVOKECOMMANDINFOEX info = {sizeof(info)};
+            info.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE |
+                         CMIC_MASK_FLAG_LOG_USAGE;
+            if (GetKeyState(VK_CONTROL) & 0x8000) {
+                info.fMask |= CMIC_MASK_CONTROL_DOWN;
+            }
+            if (GetKeyState(VK_SHIFT) & 0x8000) {
+                info.fMask |= CMIC_MASK_SHIFT_DOWN;
+            }
+            info.hwnd = owner;
+            info.lpVerb = MAKEINTRESOURCEA(command - kShellFirst);
+            info.lpVerbW = MAKEINTRESOURCEW(command - kShellFirst);
+            info.nShow = SW_SHOWNORMAL;
+            info.ptInvoke = screenPt;
+            HRESULT hr = shellMenu->InvokeCommand(
+                reinterpret_cast<CMINVOKECOMMANDINFO*>(&info));
+            if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+                Wh_Log(L"Menu command %d failed, error 0x%08X",
+                       command - static_cast<int>(kShellFirst),
+                       static_cast<unsigned>(hr));
+            }
+        }
+    }
+    if (shellMenu) {
+        shellMenu->Release();
     }
     DestroyMenu(menu);
-    if (g_exitRequested) {
+    if (g_exitRequested || command >= static_cast<int>(kShellFirst)) {
         return;
     }
 
@@ -3010,6 +3149,12 @@ void MarkClosedByUser() {
 
 LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                               LPARAM lParam) {
+    LRESULT shellResult;
+    if ((g_shellMenu3 || g_shellMenu2) &&
+        HandleShellMenuMessage(msg, wParam, lParam, &shellResult)) {
+        return shellResult;
+    }
+
     switch (msg) {
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT && !g_popup.closing) {
@@ -3668,9 +3813,9 @@ void LoadSettings() {
                        : theme == L"light" ? Theme::Light
                                            : Theme::Auto;
     g_settings.pinned = ReadStringSetting(L"buttonMode") != L"window";
-    g_settings.buttonStyle = ReadStringSetting(L"buttonStyle") == L"wide"
-                                 ? ButtonStyle::Wide
-                                 : ButtonStyle::Square;
+    g_settings.buttonStyle = ReadStringSetting(L"buttonStyle") == L"square"
+                                 ? ButtonStyle::Square
+                                 : ButtonStyle::Wide;
     g_settings.glass = ReadStringSetting(L"background") != L"solid";
     std::wstring animation = ReadStringSetting(L"animation");
     g_settings.animation = animation == L"fade"   ? Animation::Fade
