@@ -8,7 +8,7 @@
 // @include         explorer.exe
 // @license         MIT
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lshell32 -lshlwapi -luuid -lgdi32 -lgdiplus -ldwmapi -lcomctl32 -lshcore -ladvapi32 -luser32
+// @compilerOptions -lole32 -loleaut32 -lshell32 -lshlwapi -luuid -lgdi32 -lgdiplus -ldwmapi -lcomctl32 -lshcore -ladvapi32 -luser32 -lruntimeobject
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -90,6 +90,11 @@ to the old one.
 
 ## Looks
 
+- **Wide folder buttons (Windows 11):** the folder's taskbar button gets
+  wider and shows two big app icons and four small ones, like a big folder
+  on a phone's home screen. The folder's name shows when you hover over it.
+  Turn it off to get a normal square button. On Windows 10 the button is
+  always square.
 - **Folder button style:**
   - **Big and small** (the default) looks like a category in a phone's App
     Library: the first three apps big, and the next four small together in
@@ -128,9 +133,10 @@ to the old one.
 
 ## Things to know
 
-- Windows draws every taskbar icon as a small square with no name under it.
-  So the wide "big and small" look is squeezed into a square on the button.
-  The folder's name shows when you hover over it.
+- Windows 10 draws every taskbar icon as a small square with no name under
+  it, so there the look is squeezed into a square. On Windows 11 the mod
+  widens the button itself; the first time, Windhawk downloads the
+  taskbar's symbols, which can take a minute.
 - When you change a folder's apps or looks, its pinned icon is updated. If
   the taskbar keeps showing the old icon, restarting Explorer (or signing
   out and in) refreshes it.
@@ -223,6 +229,12 @@ on Windows 10, and each folder can sit anywhere between your pinned apps.
   - auto: Follow Windows (light or dark taskbar)
   - dark: Dark
   - light: Light
+- wideButtons: true
+  $name: Wide folder buttons (Windows 11)
+  $description: >-
+    Makes each pinned folder's taskbar button wide, with two big app icons and
+    four small ones, like a phone's big folder. On Windows 10 the button stays
+    square
 - closeAfterLaunch: true
   $name: Close the folder after opening an app
 - showRunning: true
@@ -247,10 +259,27 @@ on Windows 10, and each folder can sit anywhere between your pinned apps.
 #include <shlobj.h>
 #include <shlwapi.h>
 
+#include <windhawk_utils.h>
+
+#include <inspectable.h>
+
+// The Windows 11 taskbar is made with XAML; the wide folder buttons change it.
+#undef GetCurrentTime
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.UI.Xaml.Automation.h>
+#include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Media.Imaging.h>
+#include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.h>
+#include <winrt/base.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -360,6 +389,7 @@ struct Settings {
     bool closeAfterLaunch = true;
     bool showRunning = true;
     bool switchToRunning = true;
+    bool wideButtons = true;
 } g_settings;
 
 struct Item {
@@ -493,6 +523,14 @@ bool g_exitRequested = false;
 // While a folder is open, the auto-hidden taskbar on its monitor stays up
 // (set by the UI thread, read on the taskbar's thread).
 std::atomic<HMONITOR> g_keepTaskbarMonitor{nullptr};
+
+// The wide tile picture of each folder, by folder number, as a file:/// URI.
+// Written by the UI thread, read on the taskbar's thread.
+std::mutex g_wideTilesMutex;
+std::map<int, std::wstring> g_wideTileUris;
+
+constexpr UINT WM_APP_REFRESH_TILES = WM_APP + 6;
+void RefreshTaskbarTiles();
 
 // Menus and dialogs run their own message loops. A reload or exit that
 // arrives during one waits until it's closed, because the folders it
@@ -3834,6 +3872,7 @@ void LoadSettings() {
     g_settings.showSearch = Wh_GetIntSetting(L"showSearch") != 0;
     g_settings.closeAfterLaunch = Wh_GetIntSetting(L"closeAfterLaunch") != 0;
     g_settings.showRunning = Wh_GetIntSetting(L"showRunning") != 0;
+    g_settings.wideButtons = Wh_GetIntSetting(L"wideButtons") != 0;
     g_settings.switchToRunning = Wh_GetIntSetting(L"switchToRunning") != 0;
 }
 
@@ -3903,6 +3942,90 @@ std::unique_ptr<Item> MakeItem(const std::wstring& line) {
     return item;
 }
 
+
+std::wstring MakeFileUri(const std::wstring& path) {
+    std::wstring uri = L"file:///";
+    for (wchar_t c : path) {
+        switch (c) {
+            case L'\\':
+                uri += L'/';
+                break;
+            case L' ':
+                uri += L"%20";
+                break;
+            case L'#':
+                uri += L"%23";
+                break;
+            case L'%':
+                uri += L"%25";
+                break;
+            default:
+                uri += c;
+                break;
+        }
+    }
+    return uri;
+}
+
+// Draws each folder's wide tile into a PNG for the Windows 11 taskbar, and
+// tells the taskbar.
+void UpdateWideTiles(const std::wstring& iconDir, bool light) {
+    std::map<int, std::wstring> uris;
+    std::vector<std::wstring> keep;
+    if (g_settings.wideButtons) {
+        // Drawn big, so it stays sharp on high-DPI screens.
+        constexpr int kHeight = 120;
+        int width = static_cast<int>(
+            std::ceil(WideTileWidth(static_cast<float>(kHeight))));
+        for (const auto& folder : g_folders) {
+            std::vector<BYTE> png;
+            {
+                Gdiplus::Bitmap bitmap(width, kHeight, PixelFormat32bppARGB);
+                {
+                    Gdiplus::Graphics g(&bitmap);
+                    g.Clear(Gdiplus::Color(0, 0, 0, 0));
+                    DrawWideTile(g, *folder, 0, 0, static_cast<float>(kHeight),
+                                 light);
+                }
+                if (!EncodePng(bitmap, png)) {
+                    continue;
+                }
+            }
+            WCHAR fileName[64];
+            swprintf_s(fileName, L"wide-%d-%08X.png", folder->number,
+                       static_cast<unsigned>(HashBytes(png)));
+            std::wstring path = iconDir + L"\\" + fileName;
+            if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES ||
+                WriteFileBytes(path, png)) {
+                uris[folder->number] = MakeFileUri(path);
+                keep.push_back(path);
+            }
+        }
+    }
+
+    // Old pictures.
+    WIN32_FIND_DATAW fd;
+    std::wstring pattern = iconDir + L"\\wide-*.png";
+    HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            std::wstring path = iconDir + L"\\" + fd.cFileName;
+            if (std::none_of(keep.begin(), keep.end(),
+                             [&](const std::wstring& k) {
+                                 return _wcsicmp(k.c_str(), path.c_str()) == 0;
+                             })) {
+                DeleteFileW(path.c_str());
+            }
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_wideTilesMutex);
+        g_wideTileUris = std::move(uris);
+    }
+    RefreshTaskbarTiles();
+}
 
 void DestroyFolders() {
     ClosePopup(false);
@@ -4038,6 +4161,7 @@ void BuildFolders() {
     std::vector<std::wstring> pinnedIcons;
     UpdatePinnedShortcuts(pinnedIcons);
     DeleteUnusedIcons(iconDir, pinnedIcons);
+    UpdateWideTiles(iconDir, light);
     Wh_Log(L"Loaded %d folders", static_cast<int>(g_folders.size()));
 }
 
@@ -4087,6 +4211,10 @@ LRESULT CALLBACK ListenerWndProc(HWND hwnd, UINT msg, WPARAM wParam,
             } else {
                 ReloadNow();
             }
+            return 0;
+
+        case WM_APP_REFRESH_TILES:
+            RefreshTaskbarTiles();
             return 0;
 
         case WM_APP_EXIT:
@@ -4287,6 +4415,354 @@ LRESULT WINAPI DispatchMessageW_Hook(const MSG* msg) {
     return DispatchMessageW_Original(msg);
 }
 
+// ---------------------------------------------------------------------------
+// Wide folder buttons on the Windows 11 taskbar
+// ---------------------------------------------------------------------------
+//
+// Windows draws every taskbar button with a small square icon. On Windows 11
+// the taskbar is made with XAML, so the mod widens a pinned folder's button
+// and puts the folder's wide tile over its icon. A button is a folder's when
+// its app ID (which the button carries as its automation ID) is one of the
+// mod's. Everything here runs on the taskbar's thread.
+
+namespace wux = winrt::Windows::UI::Xaml;
+
+constexpr wchar_t kTileImageName[] = L"WindhawkAppFolderTile";
+
+std::atomic<bool> g_taskbarHooked{false};
+std::atomic<bool> g_unloadingTiles{false};
+
+// Buttons that got a wide tile, to put back when the mod is turned off.
+std::mutex g_tiledButtonsMutex;
+std::vector<winrt::weak_ref<wux::FrameworkElement>> g_tiledButtons;
+
+wux::FrameworkElement FindChildByName(wux::FrameworkElement const& element,
+                                      PCWSTR name) {
+    int count = wux::Media::VisualTreeHelper::GetChildrenCount(element);
+    for (int i = 0; i < count; i++) {
+        auto child = wux::Media::VisualTreeHelper::GetChild(element, i)
+                         .try_as<wux::FrameworkElement>();
+        if (child && child.Name() == name) {
+            return child;
+        }
+    }
+    return nullptr;
+}
+
+int ButtonFolderNumber(wux::FrameworkElement const& button) {
+    std::wstring id{
+        wux::Automation::AutomationProperties::GetAutomationId(button)};
+    size_t at = id.find(kAppIdPrefix);
+    if (at == std::wstring::npos) {
+        return 0;
+    }
+    return _wtoi(id.c_str() + at + wcslen(kAppIdPrefix));
+}
+
+// What the mod changed on a button, kept in its tile's Tag to undo it:
+// "column width|column unit|panel width|picture URI".
+struct TileTag {
+    double columnWidth = 40;
+    int columnUnit = static_cast<int>(wux::GridUnitType::Pixel);
+    double panelWidth = std::numeric_limits<double>::quiet_NaN();
+    std::wstring uri;
+};
+
+TileTag ReadTileTag(wux::Controls::Image const& image) {
+    TileTag tag;
+    auto text = winrt::unbox_value_or<winrt::hstring>(image.Tag(), L"");
+    std::wstring s{text};
+    size_t a = s.find(L'|');
+    size_t b = a == std::wstring::npos ? a : s.find(L'|', a + 1);
+    size_t c = b == std::wstring::npos ? b : s.find(L'|', b + 1);
+    if (c == std::wstring::npos) {
+        return tag;
+    }
+    tag.columnWidth = _wtof(s.substr(0, a).c_str());
+    tag.columnUnit = _wtoi(s.substr(a + 1, b - a - 1).c_str());
+    std::wstring panel = s.substr(b + 1, c - b - 1);
+    tag.panelWidth = panel == L"nan" ? std::numeric_limits<double>::quiet_NaN()
+                                     : _wtof(panel.c_str());
+    tag.uri = s.substr(c + 1);
+    return tag;
+}
+
+void WriteTileTag(wux::Controls::Image const& image, const TileTag& tag) {
+    std::wstring s = std::to_wstring(tag.columnWidth) + L"|" +
+                     std::to_wstring(tag.columnUnit) + L"|" +
+                     (std::isnan(tag.panelWidth)
+                          ? std::wstring(L"nan")
+                          : std::to_wstring(tag.panelWidth)) +
+                     L"|" + tag.uri;
+    image.Tag(winrt::box_value(winrt::hstring(s)));
+}
+
+void RemoveTile(wux::Controls::Grid const& iconPanel,
+                wux::Controls::Image const& image) {
+    TileTag tag = ReadTileTag(image);
+    auto columns = iconPanel.ColumnDefinitions();
+    if (columns.Size() > 0) {
+        columns.GetAt(0).Width(wux::GridLength{
+            tag.columnWidth, static_cast<wux::GridUnitType>(tag.columnUnit)});
+    }
+    if (std::isnan(tag.panelWidth)) {
+        iconPanel.ClearValue(wux::FrameworkElement::WidthProperty());
+    } else {
+        iconPanel.Width(tag.panelWidth);
+    }
+    if (auto icon = FindChildByName(iconPanel, L"Icon")) {
+        icon.ClearValue(wux::UIElement::OpacityProperty());
+    }
+    uint32_t index;
+    if (iconPanel.Children().IndexOf(image, index)) {
+        iconPanel.Children().RemoveAt(index);
+    }
+}
+
+// Gives the button its folder's wide tile, or takes it away if it isn't a
+// folder (anymore), the option is off or the mod is being turned off.
+void UpdateButtonTile(wux::FrameworkElement const& button) {
+    auto iconPanel =
+        FindChildByName(button, L"IconPanel").try_as<wux::Controls::Grid>();
+    if (!iconPanel) {
+        return;
+    }
+    auto image = FindChildByName(iconPanel, kTileImageName)
+                     .try_as<wux::Controls::Image>();
+
+    std::wstring uri;
+    if (!g_unloadingTiles) {
+        int number = ButtonFolderNumber(button);
+        if (number > 0) {
+            std::lock_guard<std::mutex> lock(g_wideTilesMutex);
+            auto it = g_wideTileUris.find(number);
+            if (it != g_wideTileUris.end()) {
+                uri = it->second;
+            }
+        }
+    }
+    if (uri.empty()) {
+        if (image) {
+            RemoveTile(iconPanel, image);
+        }
+        return;
+    }
+
+    auto icon = FindChildByName(iconPanel, L"Icon");
+    double iconSize = icon ? icon.Width() : 0;
+    if (!(iconSize > 0) && icon) {
+        iconSize = icon.ActualWidth();
+    }
+    if (!(iconSize > 0)) {
+        iconSize = 24;
+    }
+    double tileH = std::round(iconSize * 1.5);
+    double tileW = std::round(WideTileWidth(static_cast<float>(tileH)));
+    double columnW = tileW + 8;
+
+    auto columns = iconPanel.ColumnDefinitions();
+    if (!image) {
+        TileTag tag;
+        if (columns.Size() > 0) {
+            auto width = columns.GetAt(0).Width();
+            tag.columnWidth = width.Value;
+            tag.columnUnit = static_cast<int>(width.GridUnitType);
+        }
+        tag.panelWidth = iconPanel.Width();
+        image = wux::Controls::Image();
+        image.Name(kTileImageName);
+        image.IsHitTestVisible(false);
+        image.Stretch(wux::Media::Stretch::Uniform);
+        image.HorizontalAlignment(wux::HorizontalAlignment::Center);
+        image.VerticalAlignment(wux::VerticalAlignment::Center);
+        wux::Controls::Grid::SetColumn(image, 0);
+        WriteTileTag(image, tag);
+        iconPanel.Children().Append(image);
+
+        std::lock_guard<std::mutex> lock(g_tiledButtonsMutex);
+        g_tiledButtons.push_back(winrt::make_weak(button));
+    }
+
+    TileTag tag = ReadTileTag(image);
+    if (tag.uri != uri) {
+        wux::Media::Imaging::BitmapImage bitmap;
+        bitmap.UriSource(winrt::Windows::Foundation::Uri(uri));
+        image.Source(bitmap);
+        tag.uri = uri;
+        WriteTileTag(image, tag);
+    }
+    if (image.Width() != tileW) {
+        image.Width(tileW);
+        image.Height(tileH);
+    }
+    if (columns.Size() > 0) {
+        auto width = columns.GetAt(0).Width();
+        if (width.Value != columnW ||
+            width.GridUnitType != wux::GridUnitType::Pixel) {
+            columns.GetAt(0).Width(
+                wux::GridLength{columnW, wux::GridUnitType::Pixel});
+        }
+    }
+    if (!std::isnan(tag.panelWidth) && iconPanel.Width() < columnW) {
+        iconPanel.Width(columnW);
+    }
+    if (icon && icon.Opacity() != 0) {
+        icon.Opacity(0);
+    }
+}
+
+void UpdateTiledButtons() {
+    std::vector<winrt::weak_ref<wux::FrameworkElement>> buttons;
+    {
+        std::lock_guard<std::mutex> lock(g_tiledButtonsMutex);
+        buttons.swap(g_tiledButtons);
+    }
+    for (auto& weak : buttons) {
+        if (auto button = weak.get()) {
+            try {
+                // Adds it to the list again if it keeps its tile.
+                UpdateButtonTile(button);
+            } catch (...) {
+            }
+        }
+    }
+}
+
+using TaskListButton_UpdateVisualStates_t = void(WINAPI*)(void* pThis);
+TaskListButton_UpdateVisualStates_t TaskListButton_UpdateVisualStates_Original;
+void WINAPI TaskListButton_UpdateVisualStates_Hook(void* pThis) {
+    TaskListButton_UpdateVisualStates_Original(pThis);
+    if (g_unloadingTiles) {
+        return;
+    }
+    try {
+        // The button's IUnknown, as Taskbar Labels and other mods find it.
+        void* unknownPtr = reinterpret_cast<void**>(pThis) + 3;
+        winrt::Windows::Foundation::IUnknown unknown;
+        winrt::copy_from_abi(unknown, unknownPtr);
+        if (auto button = unknown.try_as<wux::FrameworkElement>()) {
+            UpdateButtonTile(button);
+        }
+    } catch (...) {
+    }
+}
+
+HWND FindTaskbarWindow() {
+    HWND found = nullptr;
+    EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            DWORD pid = 0;
+            WCHAR className[32];
+            if (GetWindowThreadProcessId(hwnd, &pid) &&
+                pid == GetCurrentProcessId() &&
+                GetClassNameW(hwnd, className, ARRAYSIZE(className)) &&
+                _wcsicmp(className, L"Shell_TrayWnd") == 0) {
+                *reinterpret_cast<HWND*>(lParam) = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
+// Runs `proc` on the thread of `hwnd`, and waits for it.
+bool RunFromWindowThread(HWND hwnd, void (*proc)()) {
+    static const UINT runMsg =
+        RegisterWindowMessageW(L"Windhawk_RunFromWindowThread_" WH_MOD_ID);
+    DWORD threadId = GetWindowThreadProcessId(hwnd, nullptr);
+    if (!threadId) {
+        return false;
+    }
+    if (threadId == GetCurrentThreadId()) {
+        proc();
+        return true;
+    }
+    HHOOK hook = SetWindowsHookExW(
+        WH_CALLWNDPROC,
+        [](int code, WPARAM wParam, LPARAM lParam) -> LRESULT {
+            if (code == HC_ACTION) {
+                auto* cwp = reinterpret_cast<const CWPSTRUCT*>(lParam);
+                if (cwp->message == runMsg) {
+                    reinterpret_cast<void (*)()>(cwp->lParam)();
+                }
+            }
+            return CallNextHookEx(nullptr, code, wParam, lParam);
+        },
+        nullptr, threadId);
+    if (!hook) {
+        return false;
+    }
+    SendMessageW(hwnd, runMsg, 0, reinterpret_cast<LPARAM>(proc));
+    UnhookWindowsHookEx(hook);
+    return true;
+}
+
+// After the folders or their tiles changed: update the buttons that have a
+// tile, and have the taskbar redraw its buttons so new ones get theirs.
+void RefreshTaskbarTiles() {
+    if (!g_taskbarHooked) {
+        return;
+    }
+    HWND taskbar = FindTaskbarWindow();
+    if (!taskbar) {
+        return;
+    }
+    RunFromWindowThread(taskbar, UpdateTiledButtons);
+    if (HWND rebar = FindWindowExW(taskbar, nullptr, L"ReBarWindow32", nullptr)) {
+        if (HWND taskSwitcher =
+                FindWindowExW(rebar, nullptr, L"MSTaskSwWClass", nullptr)) {
+            // The same refresh Taskbar Labels uses: the taskbar's buttons
+            // update their look.
+            PostMessageW(taskSwitcher, 0x452, 3, 0);
+        }
+    }
+}
+
+HMODULE GetTaskbarViewModule() {
+    HMODULE module = GetModuleHandleW(L"Taskbar.View.dll");
+    if (!module) {
+        module = GetModuleHandleW(L"ExplorerExtensions.dll");
+    }
+    return module;
+}
+
+bool HookTaskbarView(HMODULE module) {
+    // Taskbar.View.dll, ExplorerExtensions.dll
+    WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {
+        {
+            {LR"(private: void __cdecl winrt::Taskbar::implementation::TaskListButton::UpdateVisualStates(void))"},
+            &TaskListButton_UpdateVisualStates_Original,
+            TaskListButton_UpdateVisualStates_Hook,
+        },
+    };
+    if (!WindhawkUtils::HookSymbols(module, symbolHooks,
+                                    ARRAYSIZE(symbolHooks))) {
+        Wh_Log(L"Couldn't hook the Windows 11 taskbar; buttons stay square");
+        return false;
+    }
+    g_taskbarHooked = true;
+    return true;
+}
+
+std::atomic<bool> g_taskbarViewHandled{false};
+
+using LoadLibraryExW_t = decltype(&LoadLibraryExW);
+LoadLibraryExW_t LoadLibraryExW_Original;
+HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR fileName, HANDLE file,
+                                   DWORD flags) {
+    HMODULE module = LoadLibraryExW_Original(fileName, file, flags);
+    if (module && !g_taskbarViewHandled && module == GetTaskbarViewModule() &&
+        !g_taskbarViewHandled.exchange(true)) {
+        Wh_Log(L"Taskbar view loaded");
+        if (HookTaskbarView(module)) {
+            Wh_ApplyHookOperations();
+            PostControl(WM_APP_REFRESH_TILES);
+        }
+    }
+    return module;
+}
+
 }  // namespace
 
 BOOL Wh_ModInit() {
@@ -4315,6 +4791,20 @@ BOOL Wh_ModInit() {
         Wh_Log(L"Couldn't hook DispatchMessageW");
     }
 
+    // Wide folder buttons on Windows 11. The taskbar's module may load later.
+    if (HMODULE taskbarView = GetTaskbarViewModule()) {
+        g_taskbarViewHandled = true;
+        HookTaskbarView(taskbarView);
+    } else if (HMODULE kernelBase = GetModuleHandleW(L"kernelbase.dll")) {
+        auto target = reinterpret_cast<LoadLibraryExW_t>(
+            reinterpret_cast<void*>(GetProcAddress(kernelBase, "LoadLibraryExW")));
+        if (target) {
+            Wh_SetFunctionHook(reinterpret_cast<void*>(target),
+                               reinterpret_cast<void*>(LoadLibraryExW_Hook),
+                               reinterpret_cast<void**>(&LoadLibraryExW_Original));
+        }
+    }
+
     g_readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_thread = CreateThread(nullptr, 0, UiThread, nullptr, 0, &g_threadId);
     if (!g_thread) {
@@ -4324,6 +4814,22 @@ BOOL Wh_ModInit() {
     }
     WaitForSingleObject(g_readyEvent, 10000);
     return TRUE;
+}
+
+void Wh_ModAfterInit() {
+    // The hooks are on now: give the existing buttons their tiles.
+    PostControl(WM_APP_REFRESH_TILES);
+}
+
+void Wh_ModBeforeUninit() {
+    // Put the folder buttons back to normal while the mod's code is still
+    // there.
+    g_unloadingTiles = true;
+    if (g_taskbarHooked) {
+        if (HWND taskbar = FindTaskbarWindow()) {
+            RunFromWindowThread(taskbar, UpdateTiledButtons);
+        }
+    }
 }
 
 void Wh_ModUninit() {
