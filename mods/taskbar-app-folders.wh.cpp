@@ -1,10 +1,12 @@
 // ==WindhawkMod==
 // @id              taskbar-app-folders
 // @name            Taskbar App Folders
-// @description     Phone-style app folders on the taskbar: pin a folder, click it and a frosted-glass grid of your apps opens, with search
-// @version         1.2
+// @description     Phone-style app folders you pin anywhere on the taskbar, on Windows 10 and 11: a frosted-glass grid of your apps with search, dots on open apps, a + button to add apps, Store apps and web links
+// @version         1.3
 // @author          Daboor
+// @github          https://github.com/Daboor-14
 // @include         explorer.exe
+// @license         MIT
 // @architecture    x86-64
 // @compilerOptions -lole32 -loleaut32 -lshell32 -lshlwapi -luuid -lgdi32 -lgdiplus -ldwmapi -lcomctl32 -lshcore -ladvapi32 -luser32
 // ==/WindhawkMod==
@@ -61,6 +63,31 @@ then the app: `Calculator | shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3
 **Finding a Store app's ID:** run `Get-StartApps` in PowerShell. The `AppID`
 column is the part that goes after `shell:AppsFolder\`.
 
+### Adding apps without opening the settings
+
+Every folder also has a **folder on disk**. Whatever is in it shows up in the
+folder after the apps from the settings: shortcuts, programs, documents and
+folders. By default it's `%USERPROFILE%\Taskbar App Folders\<folder name>`,
+and you can pick another one in the folder's settings.
+
+- The **+ button** next to the search bar opens a file picker in the Start
+  menu's programs folder. Pick one or more apps and they're added as
+  shortcuts to the folder on disk.
+- **Right-click an empty spot** in an open folder for **Add apps**, **Open
+  folder in File Explorer** (drag anything in there) and **Change
+  settings**.
+- **Right-click an app** that came from the folder on disk for **Remove from
+  folder**. A shortcut goes to the Recycle Bin. A real file or folder is
+  deleted the normal way, so Windows may ask first.
+
+Apps from the settings can only be removed in the settings. Changes made in
+File Explorer show up the next time you open the folder. A folder shows up
+to 120 entries from disk.
+
+The default folder on disk follows the folder's name. If you rename a
+folder, move its files to the new folder on disk, or set **Folder on disk**
+to the old one.
+
 ## Looks
 
 - **Folder button style:**
@@ -79,9 +106,18 @@ column is the part that goes after `shell:AppsFolder\`.
   anywhere else, or press Esc) to close it.
 - **Type** to search the folder's apps. Enter opens the first match, Esc
   clears the search.
-- **Click an app** to open it. **Ctrl+Shift+click** opens it as administrator.
-- **Right-click an app** for Open, Run as administrator and Open file location.
-- **Arrow keys** and **Enter** work while a folder is open.
+- **Click an app** to open it. If the app is already open, a dot shows under
+  it and clicking switches to its window, like the taskbar does.
+  **Shift+click** or **middle-click** opens a new window instead, and
+  **Ctrl+Shift+click** opens it as administrator.
+- **Right-click an app** for Open (or Switch to), Open new window, Run as
+  administrator, Open file location, Add apps and, for apps from the folder
+  on disk, Remove from folder.
+- **Arrow keys**, **Enter**, **Page Up**, **Page Down**, **Home** and
+  **End** work while a folder is open.
+- A big folder that doesn't fit on the screen scrolls with the mouse wheel.
+- Opened from the keyboard (like **Win+number** for a pinned folder), the
+  folder opens from the middle of the taskbar instead of the mouse.
 - The **pencil button** next to the search bar opens Windhawk, where you can
   change this mod's settings. Windows may ask for permission first.
 
@@ -101,7 +137,18 @@ column is the part that goes after `shell:AppsFolder\`.
 - The frosted glass is a blurred picture of the screen taken when the folder
   opens. If something behind it moves, like a video, the glass doesn't
   follow.
+- An app counts as open when one of its windows is on the taskbar. Apps
+  started through a launcher (some games and chat apps) may not get a dot.
+- Everything the mod does, like reading folders and icons, runs on its own
+  thread, so a slow disk never freezes the taskbar.
 - Only Windows 10 64-bit and Windows 11 are supported.
+
+## Similar mods
+
+[Taskbar Mini Folders](https://windhawk.net/mods/taskbar-mini-folders) shows
+folders from disk as tiles inside the Windows 11 taskbar itself, next to the
+Start button. This mod uses pinned taskbar buttons instead, so it also works
+on Windows 10, and each folder can sit anywhere between your pinned apps.
 */
 // ==/WindhawkModReadme==
 
@@ -122,6 +169,12 @@ column is the part that goes after `shell:AppsFolder\`.
         One app per line: a full path, a program name like chrome.exe, a
         shortcut, a shell:AppsFolder\... Store app, or a web address. To set
         the name shown in the folder, write: Name | app
+    - path: ''
+      $name: Folder on disk
+      $description: >-
+        Its shortcuts and files show up after the apps above, and the +
+        button adds apps here. Empty uses
+        %USERPROFILE%\Taskbar App Folders\<folder name>
   $name: Folders
   $description: Each folder becomes its own taskbar button
 - buttonMode: pinned
@@ -149,7 +202,7 @@ column is the part that goes after `shell:AppsFolder\`.
   - fade: Fade in
   - none: None
 - showSearch: true
-  $name: Show the search bar and edit button
+  $name: Show the search bar and the + and edit buttons
 - columns: 4
   $name: Apps per row
   $description: How many apps fit on one row of an open folder (1 to 12)
@@ -164,6 +217,12 @@ column is the part that goes after `shell:AppsFolder\`.
   - light: Light
 - closeAfterLaunch: true
   $name: Close the folder after opening an app
+- showRunning: true
+  $name: Show a dot under apps that are open
+- switchToRunning: true
+  $name: Clicking an open app switches to it
+  $description: >-
+    Like the taskbar. Shift+click or middle-click always opens a new window
 */
 // ==/WindhawkModSettings==
 
@@ -200,7 +259,8 @@ constexpr UINT WM_APP_RELOAD = WM_APP + 1;
 constexpr UINT WM_APP_EXIT = WM_APP + 2;
 constexpr UINT WM_APP_SHOW_POPUP = WM_APP + 3;
 constexpr UINT WM_APP_REMINIMIZE = WM_APP + 4;
-constexpr UINT WM_APP_OPEN_FOLDER = WM_APP + 5;  // wParam: folder number.
+// wParam: folder number. lParam: 1 to skip the check for changes on disk.
+constexpr UINT WM_APP_OPEN_FOLDER = WM_APP + 5;
 
 constexpr wchar_t kListenerClass[] = L"Windhawk_TaskbarAppFolders_Listener";
 
@@ -223,9 +283,11 @@ constexpr double kCloseAnimMs = 150;
 constexpr int kHitNone = -1;
 constexpr int kHitSearch = -2;
 constexpr int kHitEdit = -3;
+constexpr int kHitAdd = -4;
 
 constexpr int kMaxFolders = 20;
-constexpr int kMaxItemsPerFolder = 60;
+constexpr int kMaxItemsPerFolder = 60;  // Lines in the settings.
+constexpr int kMaxDiskItems = 120;      // Entries of the folder on disk.
 
 // A click on the folder's taskbar button while the folder is open closes it
 // (by taking focus away). Ignore the "open" that follows within this window.
@@ -250,6 +312,18 @@ constexpr IID kIidImageList = {
     0x582E,
     0x4017,
     {0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50}};
+
+// Defined here for the same reason.
+constexpr CLSID kClsidFileOpenDialog = {
+    0xDC1C5A9C,
+    0xE88A,
+    0x4DDE,
+    {0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7}};
+constexpr GUID kFolderIdCommonPrograms = {
+    0x0139D44E,
+    0x6AFE,
+    0x49F2,
+    {0x86, 0x90, 0x3D, 0xAF, 0xCA, 0xE6, 0xFF, 0xB8}};
 
 // GDI+ PNG encoder.
 constexpr CLSID kPngEncoderClsid = {
@@ -276,6 +350,8 @@ struct Settings {
     Animation animation = Animation::Zoom;
     bool showSearch = true;
     bool closeAfterLaunch = true;
+    bool showRunning = true;
+    bool switchToRunning = true;
 } g_settings;
 
 struct Item {
@@ -285,6 +361,14 @@ struct Item {
     bool isUrl = false;
     bool missing = false;
     std::unique_ptr<Gdiplus::Bitmap> icon;
+
+    // Set for entries of the folder on disk: the file itself, which
+    // "Remove from folder" deletes.
+    std::wstring diskPath;
+
+    // What a running window of this app looks like, to show it as open.
+    std::wstring exePath;  // The program the item starts.
+    std::wstring appId;    // A Store or packaged app's AppUserModelID.
 
     Item() = default;
     Item(const Item&) = delete;
@@ -304,6 +388,8 @@ struct Folder {
     HICON bigIcon = nullptr;
     HICON smallIcon = nullptr;
     std::wstring iconPath;
+    std::wstring diskDir;    // The folder on disk, which may not exist yet.
+    DWORD diskSignature = 0;  // Of its contents when they were read.
     DWORD lastPopupClose = 0;
     DWORD lastShowRequest = 0;
 
@@ -321,6 +407,7 @@ struct Layout {
     int searchH = 0;     // 0 when the search bar is hidden.
     RECT searchRect = {};
     RECT editRect = {};
+    RECT addRect = {};
     RECT titleRect = {};
     int titleH = 0;
     int cellW = 0;
@@ -328,7 +415,8 @@ struct Layout {
     int icon = 0;
     int radius = 0;
     int cols = 1;
-    int rows = 1;
+    int rows = 1;      // Rows of all the folder's apps.
+    int viewRows = 1;  // Rows that fit; the rest scrolls.
     int panelW = 0;
     int panelH = 0;
     int width = 0;   // Window width, shadow included.
@@ -348,12 +436,20 @@ struct PopupState {
     bool trackingMouse = false;
     bool light = false;
     POINT pos = {};
+    POINT anchor = {};  // The point on the taskbar it opened from.
     Layout layout;
 
     // Search.
     std::wstring query;
     std::vector<int> visible;  // Indexes into the folder's items.
     bool caretOn = true;
+
+    // Scrolling, in rows, for folders taller than the screen.
+    int scrollRow = 0;
+    int wheelDelta = 0;
+
+    // A window of each item's app that is open, by item index, or null.
+    std::vector<HWND> running;
 
     // Animation. progress goes from 0 (hidden) to 1 (fully open).
     double progress = 0;
@@ -376,6 +472,47 @@ ULONG_PTR g_gdiplusToken = 0;
 UINT g_taskbarCreatedMsg = 0;
 bool g_reloadPending = false;
 std::atomic<HWND> g_listener{nullptr};
+// The listener window, for reload and exit requests. Messages to a window
+// survive the modal loops of menus and dialogs; thread messages don't.
+std::atomic<HWND> g_controlWindow{nullptr};
+// A folder to open once the reload in progress is done, and the point it
+// opened from before.
+int g_openAfterReload = 0;
+POINT g_reopenAnchor = {};
+bool g_reopenHasAnchor = false;
+bool g_exitRequested = false;
+
+// Menus and dialogs run their own message loops. A reload or exit that
+// arrives during one waits until it's closed, because the folders it
+// destroys may still be in use there.
+int g_modalDepth = 0;
+bool g_deferredReload = false;
+bool g_deferredExit = false;
+IFileDialog* g_activeDialog = nullptr;
+
+void PostControl(UINT msg) {
+    HWND window = g_controlWindow;
+    if (!window || !PostMessageW(window, msg, 0, 0)) {
+        PostThreadMessageW(g_threadId, msg, 0, 0);
+    }
+}
+
+struct ModalScope {
+    ModalScope() { g_modalDepth++; }
+    ~ModalScope() {
+        if (--g_modalDepth == 0) {
+            if (g_deferredExit) {
+                g_deferredExit = false;
+                PostControl(WM_APP_EXIT);
+            } else if (g_deferredReload) {
+                g_deferredReload = false;
+                PostControl(WM_APP_RELOAD);
+            }
+        }
+    }
+    ModalScope(const ModalScope&) = delete;
+    ModalScope& operator=(const ModalScope&) = delete;
+};
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -454,6 +591,14 @@ bool IsLightTheme() {
 DWORD HashString(const std::wstring& s, DWORD hash = 2166136261u) {
     for (wchar_t c : s) {
         hash ^= static_cast<DWORD>(c);
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+DWORD HashBytes(const std::vector<BYTE>& bytes, DWORD hash = 2166136261u) {
+    for (BYTE b : bytes) {
+        hash ^= b;
         hash *= 16777619u;
     }
     return hash;
@@ -787,9 +932,9 @@ bool EncodePng(Gdiplus::Bitmap& bitmap, std::vector<BYTE>& out) {
     return ok;
 }
 
-// Writes the tile as a multi-size .ico file, which the taskbar uses for the
-// button (through the window's relaunch icon property).
-bool WriteTileIco(const Folder& folder, bool light, const std::wstring& path) {
+// Builds the tile as a multi-size .ico file, which the taskbar uses for the
+// button (through the shortcut's icon or the window's relaunch icon).
+bool BuildTileIco(const Folder& folder, bool light, std::vector<BYTE>& file) {
     const int sizes[] = {16, 20, 24, 32, 40, 48, 64, 96, 128, 256};
     std::vector<std::vector<BYTE>> images;
     for (int size : sizes) {
@@ -813,7 +958,7 @@ bool WriteTileIco(const Folder& folder, bool light, const std::wstring& path) {
     };
     static_assert(sizeof(IconDirEntry) == 16);
 
-    std::vector<BYTE> file;
+    file.clear();
     auto put = [&](const void* data, size_t len) {
         const BYTE* p = static_cast<const BYTE*>(data);
         file.insert(file.end(), p, p + len);
@@ -836,7 +981,10 @@ bool WriteTileIco(const Folder& folder, bool light, const std::wstring& path) {
     for (const auto& image : images) {
         put(image.data(), image.size());
     }
+    return true;
+}
 
+bool WriteFileBytes(const std::wstring& path, const std::vector<BYTE>& file) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
@@ -1294,6 +1442,301 @@ void UpdatePinnedShortcuts(std::vector<std::wstring>& keepIcons) {
 }
 
 // ---------------------------------------------------------------------------
+// The folder on disk
+// ---------------------------------------------------------------------------
+//
+// Every folder also shows what's in a folder on disk, so apps can be added
+// with the + button or by dropping shortcuts there, without the settings.
+
+std::wstring DefaultDiskDir(const std::wstring& folderName) {
+    std::wstring name = SafeFileName(folderName);
+    if (name.empty()) {
+        name = L"Folder";
+    }
+    return ExpandEnv(L"%USERPROFILE%\\Taskbar App Folders\\") + name;
+}
+
+bool EnsureDirectory(const std::wstring& dir) {
+    int result = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    return result == ERROR_SUCCESS || result == ERROR_ALREADY_EXISTS ||
+           result == ERROR_FILE_EXISTS;
+}
+
+// The entries of the folder on disk, sorted the way File Explorer sorts
+// names, and a signature of the folder's contents to notice changes.
+std::vector<std::wstring> ListDiskEntries(const std::wstring& dir,
+                                          DWORD* signature) {
+    struct Entry {
+        std::wstring name;
+        FILETIME written;
+        DWORD sizeLow;
+    };
+    std::vector<Entry> entries;
+    if (!dir.empty()) {
+        WIN32_FIND_DATAW fd;
+        std::wstring pattern = dir + L"\\*";
+        HANDLE find = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd,
+                                       FindExSearchNameMatch, nullptr,
+                                       FIND_FIRST_EX_LARGE_FETCH);
+        if (find != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, L".") == 0 ||
+                    wcscmp(fd.cFileName, L"..") == 0 ||
+                    (fd.dwFileAttributes &
+                     (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) ||
+                    _wcsicmp(fd.cFileName, L"desktop.ini") == 0) {
+                    continue;
+                }
+                entries.push_back(
+                    {fd.cFileName, fd.ftLastWriteTime, fd.nFileSizeLow});
+            } while (FindNextFileW(find, &fd));
+            FindClose(find);
+        }
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const Entry& a, const Entry& b) {
+                  return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+              });
+    if (entries.size() > static_cast<size_t>(kMaxDiskItems)) {
+        entries.resize(kMaxDiskItems);
+    }
+
+    DWORD hash = HashString(dir);
+    std::vector<std::wstring> paths;
+    for (const Entry& entry : entries) {
+        hash = HashString(entry.name, hash);
+        std::vector<BYTE> stamp(sizeof(FILETIME) + sizeof(DWORD));
+        memcpy(stamp.data(), &entry.written, sizeof(FILETIME));
+        memcpy(stamp.data() + sizeof(FILETIME), &entry.sizeLow, sizeof(DWORD));
+        hash = HashBytes(stamp, hash);
+        paths.push_back(dir + L"\\" + entry.name);
+    }
+    if (signature) {
+        *signature = hash;
+    }
+    return paths;
+}
+
+// A name in `dir` that isn't taken yet: "name.lnk", then "name (2).lnk"...
+std::wstring UniquePath(const std::wstring& dir, const std::wstring& fileName) {
+    std::wstring path = dir + L"\\" + fileName;
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return path;
+    }
+    const wchar_t* ext = PathFindExtensionW(fileName.c_str());
+    std::wstring stem = fileName.substr(0, ext - fileName.c_str());
+    for (int n = 2; n < 1000; n++) {
+        path = dir + L"\\" + stem + L" (" + std::to_wstring(n) + L")" + ext;
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return path;
+        }
+    }
+    return L"";
+}
+
+// ---------------------------------------------------------------------------
+// Open apps
+// ---------------------------------------------------------------------------
+//
+// An item counts as open when a window on the taskbar belongs to its app:
+// the same AppUserModelID (Store and packaged apps, and programs that set
+// one), or else the same program file.
+
+// "{known folder GUID}\path\app.exe", the shell:AppsFolder ID Windows uses
+// for many desktop apps, as a full path.
+std::wstring KnownFolderAppPath(const std::wstring& id) {
+    if (id.size() < 40 || id[0] != L'{') {
+        return L"";
+    }
+    size_t close = id.find(L'}');
+    if (close == std::wstring::npos || close + 1 >= id.size() ||
+        id[close + 1] != L'\\') {
+        return L"";
+    }
+    GUID folderId;
+    if (FAILED(CLSIDFromString(id.substr(0, close + 1).c_str(), &folderId))) {
+        return L"";
+    }
+    PWSTR base = nullptr;
+    if (FAILED(SHGetKnownFolderPath(folderId, KF_FLAG_DEFAULT, nullptr,
+                                    &base)) ||
+        !base) {
+        return L"";
+    }
+    std::wstring path = std::wstring(base) + id.substr(close + 1);
+    CoTaskMemFree(base);
+    return path;
+}
+
+bool IsExePath(const std::wstring& path) {
+    return path.size() > 4 &&
+           _wcsicmp(path.c_str() + path.size() - 4, L".exe") == 0;
+}
+
+// Works out what a running window of the item's app looks like.
+void FindItemIdentity(Item& item) {
+    if (item.isUrl) {
+        return;
+    }
+    const wchar_t kAppsFolder[] = L"shell:AppsFolder\\";
+    if (StartsWithNoCase(item.target, kAppsFolder)) {
+        std::wstring id = item.target.substr(ARRAYSIZE(kAppsFolder) - 1);
+        std::wstring path = KnownFolderAppPath(id);
+        if (IsExePath(path)) {
+            item.exePath = path;
+        } else if (IsExePath(id) && id.find(L':') != std::wstring::npos) {
+            item.exePath = id;
+        } else {
+            item.appId = id;
+        }
+        return;
+    }
+    if (IsExePath(item.target)) {
+        item.exePath = item.target;
+        return;
+    }
+    const wchar_t* ext = PathFindExtensionW(item.target.c_str());
+    if (_wcsicmp(ext, L".lnk") == 0) {
+        if (IShellLinkW* link = LoadShortcut(item.target, STGM_READ)) {
+            item.appId = ReadShortcutAppId(link);
+            WCHAR path[MAX_PATH] = {};
+            if (SUCCEEDED(link->GetPath(path, MAX_PATH, nullptr, 0)) &&
+                IsExePath(path)) {
+                item.exePath = ExpandEnv(path);
+            }
+            link->Release();
+        }
+    }
+}
+
+struct OpenWindow {
+    HWND hwnd;
+    std::wstring exePath;
+    std::wstring appId;
+};
+
+std::wstring WindowAppId(HWND hwnd) {
+    std::wstring result;
+    IPropertyStore* store = nullptr;
+    if (SUCCEEDED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&store))) &&
+        store) {
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        if (SUCCEEDED(store->GetValue(kPkeyAppUserModelId, &pv)) &&
+            pv.vt == VT_LPWSTR && pv.pwszVal) {
+            result = pv.pwszVal;
+        }
+        PropVariantClear(&pv);
+        store->Release();
+    }
+    return result;
+}
+
+// A packaged app's AppUserModelID, from its process.
+std::wstring ProcessAppId(HANDLE process) {
+    using GetApplicationUserModelId_t = LONG(WINAPI*)(HANDLE, UINT32*, PWSTR);
+    static auto getAppId = reinterpret_cast<GetApplicationUserModelId_t>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),
+                       "GetApplicationUserModelId")));
+    if (!getAppId) {
+        return L"";
+    }
+    WCHAR id[256];
+    UINT32 length = ARRAYSIZE(id);
+    if (getAppId(process, &length, id) != ERROR_SUCCESS) {
+        return L"";
+    }
+    return id;
+}
+
+BOOL CALLBACK CollectOpenWindow(HWND hwnd, LPARAM lParam) {
+    auto* windows = reinterpret_cast<std::vector<OpenWindow>*>(lParam);
+    if (!IsWindowVisible(hwnd)) {
+        return TRUE;
+    }
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    bool appWindow = (exStyle & WS_EX_APPWINDOW) != 0;
+    if (!appWindow &&
+        ((exStyle & WS_EX_TOOLWINDOW) || GetWindow(hwnd, GW_OWNER))) {
+        return TRUE;  // Not on the taskbar.
+    }
+    // Windows of apps that are suspended in the background are cloaked by
+    // the app; windows on other virtual desktops (cloaked by the shell)
+    // still count.
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked,
+                                        sizeof(cloaked))) &&
+        (cloaked & ~DWM_CLOAKED_SHELL)) {
+        return TRUE;
+    }
+    WCHAR className[64];
+    if (GetClassNameW(hwnd, className, ARRAYSIZE(className))) {
+        for (const wchar_t* shell :
+             {L"Progman", L"WorkerW", L"Shell_TrayWnd",
+              L"Shell_SecondaryTrayWnd", kButtonClass, kPopupClass}) {
+            if (_wcsicmp(className, shell) == 0) {
+                return TRUE;
+            }
+        }
+    }
+
+    OpenWindow window = {hwnd};
+    window.appId = WindowAppId(hwnd);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (HANDLE process =
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        WCHAR path[MAX_PATH];
+        DWORD size = ARRAYSIZE(path);
+        if (QueryFullProcessImageNameW(process, 0, path, &size)) {
+            window.exePath = path;
+        }
+        if (window.appId.empty()) {
+            window.appId = ProcessAppId(process);
+        }
+        CloseHandle(process);
+    }
+    windows->push_back(std::move(window));
+    return TRUE;
+}
+
+// For each item, the most recently used window of its app, or null.
+std::vector<HWND> FindOpenWindows(const Folder& folder) {
+    std::vector<OpenWindow> windows;
+    EnumWindows(CollectOpenWindow, reinterpret_cast<LPARAM>(&windows));
+
+    std::vector<HWND> result(folder.items.size(), nullptr);
+    for (size_t i = 0; i < folder.items.size(); i++) {
+        const Item& item = *folder.items[i];
+        if (item.appId.empty() && item.exePath.empty()) {
+            continue;
+        }
+        // EnumWindows lists windows from the top, so the first match is
+        // the one used last.
+        for (const OpenWindow& window : windows) {
+            bool sameApp =
+                !item.appId.empty() && !window.appId.empty()
+                    ? _wcsicmp(item.appId.c_str(), window.appId.c_str()) == 0
+                    : !item.exePath.empty() &&
+                          _wcsicmp(item.exePath.c_str(),
+                                   window.exePath.c_str()) == 0;
+            if (sameApp) {
+                result[i] = window.hwnd;
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+void SwitchToWindow(HWND hwnd) {
+    if (IsIconic(hwnd)) {
+        ShowWindowAsync(hwnd, SW_RESTORE);
+    }
+    SetForegroundWindow(hwnd);
+}
+
+// ---------------------------------------------------------------------------
 // Popup
 // ---------------------------------------------------------------------------
 
@@ -1321,7 +1764,9 @@ bool PopupFolderValid() {
            g_popup.folder < static_cast<int>(g_folders.size());
 }
 
-Layout ComputeLayout(const Folder& folder, float scale, int columns) {
+// maxPanelH: the tallest the panel may be; rows past that scroll.
+Layout ComputeLayout(const Folder& folder, float scale, int columns,
+                     int maxPanelH) {
     Layout l;
     l.scale = scale;
     auto px = [scale](float dip) {
@@ -1346,10 +1791,15 @@ Layout ComputeLayout(const Folder& folder, float scale, int columns) {
         l.cols = 2;
         l.rows = 1;
     }
-    int minW = px(g_settings.showSearch ? 300.0f : 200.0f);
+    int minW = px(g_settings.showSearch ? 320.0f : 200.0f);
     l.panelW = std::max(l.pad * 2 + l.cols * l.cellW, minW);
     int searchBlock = l.searchH ? l.searchH + px(8) : 0;
-    l.panelH = l.pad + searchBlock + l.titleH + l.rows * l.cellH + l.pad;
+    int chrome = l.pad + searchBlock + l.titleH + l.pad;
+    l.viewRows = l.rows;
+    if (maxPanelH > 0) {
+        l.viewRows = std::clamp((maxPanelH - chrome) / l.cellH, 1, l.rows);
+    }
+    l.panelH = chrome + l.viewRows * l.cellH;
     l.width = l.panelW + 2 * l.shadow;
     l.height = l.panelH + 2 * l.shadow;
 
@@ -1357,9 +1807,11 @@ Layout ComputeLayout(const Folder& folder, float scale, int columns) {
     int top = l.shadow + l.pad;
     int right = l.shadow + l.panelW - l.pad;
     if (l.searchH) {
-        l.editRect = {right - l.searchH, top, right, top + l.searchH};
-        l.searchRect = {left, top, right - l.searchH - px(10),
-                        top + l.searchH};
+        int h = l.searchH;
+        l.editRect = {right - h, top, right, top + h};
+        l.addRect = {l.editRect.left - px(8) - h, top, l.editRect.left - px(8),
+                     top + h};
+        l.searchRect = {left, top, l.addRect.left - px(10), top + h};
     }
     l.titleRect = {left + px(6), top + searchBlock, right,
                    top + searchBlock + l.titleH};
@@ -1390,6 +1842,7 @@ std::unique_ptr<Gdiplus::FontFamily> MakeIconFontFamily() {
 
 constexpr wchar_t kGlyphSearch[] = L"\uE721";
 constexpr wchar_t kGlyphEdit[] = L"\uE70F";
+constexpr wchar_t kGlyphAdd[] = L"\uE710";
 
 void DrawCentered(Gdiplus::Graphics& g, const wchar_t* text,
                   const Gdiplus::Font& font, const Gdiplus::RectF& rect,
@@ -1484,24 +1937,39 @@ void DrawSearchRow(Gdiplus::Graphics& g, Gdiplus::Color textColor,
         g.DrawLine(&caret, caretX + s, cy - half, caretX + s, cy + half);
     }
 
-    // Edit button.
-    Gdiplus::RectF er = ToRectF(l.editRect);
-    Gdiplus::GraphicsPath circle;
-    circle.AddEllipse(er);
-    Gdiplus::SolidBrush circleBrush(
-        controlColor(g_popup.hover == kHitEdit, g_popup.pressed == kHitEdit));
-    g.FillPath(&circleBrush, &circle);
-    g.DrawPath(&outline, &circle);
+    // The + (add apps) and edit buttons.
     Gdiplus::SolidBrush glyphBrush(textColor);
-    if (iconFamily) {
-        Gdiplus::Font glyphFont(iconFamily.get(), 16.0f * s,
+    auto drawRoundButton = [&](const RECT& rect, int hit, const wchar_t* glyph,
+                               const wchar_t* fallback) {
+        Gdiplus::RectF er = ToRectF(rect);
+        Gdiplus::GraphicsPath circle;
+        circle.AddEllipse(er);
+        Gdiplus::SolidBrush circleBrush(
+            controlColor(g_popup.hover == hit, g_popup.pressed == hit));
+        g.FillPath(&circleBrush, &circle);
+        g.DrawPath(&outline, &circle);
+        if (iconFamily) {
+            Gdiplus::Font glyphFont(iconFamily.get(), 16.0f * s,
+                                    Gdiplus::FontStyleRegular,
+                                    Gdiplus::UnitPixel);
+            DrawCentered(g, glyph, glyphFont, er, glyphBrush);
+        } else {
+            Gdiplus::Font small(textFamily.get(), 11.0f * s,
                                 Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        DrawCentered(g, kGlyphEdit, glyphFont, er, glyphBrush);
-    } else {
-        Gdiplus::Font small(textFamily.get(), 11.0f * s,
-                            Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        DrawCentered(g, L"Edit", small, er, glyphBrush);
-    }
+            DrawCentered(g, fallback, small, er, glyphBrush);
+        }
+    };
+    drawRoundButton(l.addRect, kHitAdd, kGlyphAdd, L"+");
+    drawRoundButton(l.editRect, kHitEdit, kGlyphEdit, L"Edit");
+}
+
+int VisibleRowCount() {
+    int cols = std::max(g_popup.layout.cols, 1);
+    return (static_cast<int>(g_popup.visible.size()) + cols - 1) / cols;
+}
+
+int MaxScrollRow() {
+    return std::max(0, VisibleRowCount() - g_popup.layout.viewRows);
 }
 
 void DrawPopup(Gdiplus::Graphics& g, const Folder& folder) {
@@ -1589,18 +2057,28 @@ void DrawPopup(Gdiplus::Graphics& g, const Folder& folder) {
                                  panel.Width - 2 * l.pad,
                                  static_cast<float>(l.cellH));
         g.DrawString(folder.items.empty()
-                         ? L"No apps yet. Add some in the mod's settings."
+                         ? (l.searchH ? L"No apps yet. Click + to add some."
+                                      : L"No apps yet. Right-click here to "
+                                        L"add some.")
                          : L"No apps match your search.",
                      -1, &labelFont, emptyRect, &format, &subBrush);
         return;
     }
 
     float inner8 = 8.0f * l.scale;
-    for (int slot = 0; slot < static_cast<int>(g_popup.visible.size());
-         slot++) {
-        const Item& item = *folder.items[g_popup.visible[slot]];
+    Gdiplus::RectF gridClip(panel.X, static_cast<float>(l.gridY), panel.Width,
+                            static_cast<float>(l.viewRows * l.cellH));
+    g.SetClip(gridClip);
+    int firstSlot = g_popup.scrollRow * l.cols;
+    int endSlot = std::min(static_cast<int>(g_popup.visible.size()),
+                           (g_popup.scrollRow + l.viewRows) * l.cols);
+    Gdiplus::SolidBrush dotBrush(Gdiplus::Color(
+        210, subColor.GetR(), subColor.GetG(), subColor.GetB()));
+    for (int slot = firstSlot; slot < endSlot; slot++) {
+        int itemIndex = g_popup.visible[slot];
+        const Item& item = *folder.items[itemIndex];
         int col = slot % l.cols;
-        int row = slot / l.cols;
+        int row = slot / l.cols - g_popup.scrollRow;
         Gdiplus::RectF cell(static_cast<float>(l.gridX + col * l.cellW),
                             static_cast<float>(l.gridY + row * l.cellH),
                             static_cast<float>(l.cellW),
@@ -1643,11 +2121,39 @@ void DrawPopup(Gdiplus::Graphics& g, const Folder& folder) {
             }
         }
 
+        // A dot under apps that are open, like the dock on a Mac.
+        if (g_settings.showRunning &&
+            itemIndex < static_cast<int>(g_popup.running.size()) &&
+            g_popup.running[itemIndex]) {
+            float r = 1.75f * l.scale;
+            float cx = cell.X + cell.Width / 2;
+            float cy = cell.Y + inner8 + l.icon + 3.5f * l.scale;
+            g.FillEllipse(&dotBrush, cx - r, cy - r, 2 * r, 2 * r);
+        }
+
         Gdiplus::RectF labelRect(cell.X + 4 * l.scale,
                                  cell.Y + inner8 + l.icon + 6 * l.scale,
                                  cell.Width - 8 * l.scale, 18 * l.scale);
         g.DrawString(item.label.c_str(), -1, &labelFont, labelRect, &format,
                      &subBrush);
+    }
+    g.ResetClip();
+
+    // A thin scroll bar when not every row fits.
+    int maxScroll = MaxScrollRow();
+    if (maxScroll > 0) {
+        int total = VisibleRowCount();
+        float track = static_cast<float>(l.viewRows * l.cellH) - 8 * l.scale;
+        float thumb = std::max(track * l.viewRows / total, 24 * l.scale);
+        float y = l.gridY + 4 * l.scale +
+                  (track - thumb) * g_popup.scrollRow / maxScroll;
+        float w = 4 * l.scale;
+        float x = panel.X + panel.Width - l.pad / 2.0f - w / 2;
+        Gdiplus::GraphicsPath bar;
+        AddRoundRect(bar, Gdiplus::RectF(x, y, w, thumb), w / 2);
+        Gdiplus::SolidBrush barBrush(light ? Gdiplus::Color(90, 0, 0, 0)
+                                           : Gdiplus::Color(90, 255, 255, 255));
+        g.FillPath(&barBrush, &bar);
     }
 }
 
@@ -1963,6 +2469,7 @@ void RebuildVisible() {
     }
     g_popup.hover = kHitNone;
     g_popup.pressed = kHitNone;
+    g_popup.scrollRow = 0;
     // While searching, Enter opens the first match.
     g_popup.keySel = !g_popup.query.empty() && !g_popup.visible.empty()
                          ? 0
@@ -1979,6 +2486,9 @@ int PopupHitTest(int x, int y) {
         if (PtInRect(&l.editRect, pt)) {
             return kHitEdit;
         }
+        if (PtInRect(&l.addRect, pt)) {
+            return kHitAdd;
+        }
         if (PtInRect(&l.searchRect, pt)) {
             return kHitSearch;
         }
@@ -1988,10 +2498,10 @@ int PopupHitTest(int x, int y) {
     }
     int col = (x - l.gridX) / l.cellW;
     int row = (y - l.gridY) / l.cellH;
-    if (col >= l.cols || row >= l.rows) {
+    if (col >= l.cols || row >= l.viewRows) {
         return kHitNone;
     }
-    int slot = row * l.cols + col;
+    int slot = (row + g_popup.scrollRow) * l.cols + col;
     if (slot >= static_cast<int>(g_popup.visible.size())) {
         return kHitNone;
     }
@@ -2026,7 +2536,20 @@ void LaunchItem(const Item& item, bool asAdmin) {
     }
 }
 
-void ActivateItem(int index, bool asAdmin) {
+void RequestReload();
+
+// The open window to switch to instead of starting the app again, or null.
+HWND SwitchTarget(int index) {
+    if (!g_settings.switchToRunning || index < 0 ||
+        index >= static_cast<int>(g_popup.running.size())) {
+        return nullptr;
+    }
+    HWND hwnd = g_popup.running[index];
+    return hwnd && IsWindow(hwnd) ? hwnd : nullptr;
+}
+
+// forceNew: start the app even if it's open (Shift+click, middle click).
+void ActivateItem(int index, bool asAdmin, bool forceNew = false) {
     if (g_popup.folder < 0 ||
         g_popup.folder >= static_cast<int>(g_folders.size())) {
         return;
@@ -2036,17 +2559,253 @@ void ActivateItem(int index, bool asAdmin) {
         return;
     }
     const Item& item = *folder.items[index];
+    HWND open = asAdmin || forceNew ? nullptr : SwitchTarget(index);
+    if (open) {
+        ClosePopup();
+        SwitchToWindow(open);
+        return;
+    }
     if (g_settings.closeAfterLaunch) {
         ClosePopup();
     }
     LaunchItem(item, asAdmin);
 }
 
-void ActivateSlot(int slot, bool asAdmin) {
+void ActivateSlot(int slot, bool asAdmin, bool forceNew = false) {
     if (slot < 0 || slot >= static_cast<int>(g_popup.visible.size())) {
         return;
     }
-    ActivateItem(g_popup.visible[slot], asAdmin);
+    ActivateItem(g_popup.visible[slot], asAdmin, forceNew);
+}
+
+// Reloads the folders, then opens this one again, where it was if `anchor`
+// is given.
+void RequestReopen(int number, const POINT* anchor) {
+    g_openAfterReload = number;
+    g_reopenHasAnchor = anchor != nullptr;
+    if (anchor) {
+        g_reopenAnchor = *anchor;
+    }
+    RequestReload();
+}
+
+// The + button: pick programs or shortcuts to copy into the folder on disk.
+void AddAppsToFolder(int folderIndex) {
+    if (folderIndex < 0 || folderIndex >= static_cast<int>(g_folders.size())) {
+        return;
+    }
+    const Folder& folder = *g_folders[folderIndex];
+    const std::wstring dir = folder.diskDir;
+    const std::wstring name = folder.name;
+    const int number = folder.number;
+    bool hasAnchor = g_popup.hwnd && g_popup.folder == folderIndex;
+    POINT anchor = g_popup.anchor;
+    ClosePopup(false);
+
+    int added = 0;
+    {
+        ModalScope modal;
+        IFileOpenDialog* dialog = nullptr;
+        if (FAILED(CoCreateInstance(kClsidFileOpenDialog, nullptr,
+                                    CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&dialog))) ||
+            !dialog) {
+            Wh_Log(L"Couldn't create the file dialog");
+            return;
+        }
+        FILEOPENDIALOGOPTIONS options = 0;
+        dialog->GetOptions(&options);
+        dialog->SetOptions(options | FOS_ALLOWMULTISELECT |
+                           FOS_NODEREFERENCELINKS | FOS_FILEMUSTEXIST |
+                           FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT);
+        std::wstring title = L"Add to " + name;
+        dialog->SetTitle(title.c_str());
+        dialog->SetOkButtonLabel(L"Add");
+        COMDLG_FILTERSPEC filters[] = {
+            {L"Apps and shortcuts", L"*.exe;*.lnk;*.url;*.appref-ms"},
+            {L"All files", L"*.*"},
+        };
+        dialog->SetFileTypes(ARRAYSIZE(filters), filters);
+        // Start in the Start menu's programs, where most apps' shortcuts are.
+        IShellItem* start = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderItem(kFolderIdCommonPrograms,
+                                           KF_FLAG_DEFAULT, nullptr,
+                                           IID_PPV_ARGS(&start))) &&
+            start) {
+            dialog->SetFolder(start);
+            start->Release();
+        }
+
+        g_activeDialog = dialog;
+        HRESULT hr = dialog->Show(nullptr);
+        g_activeDialog = nullptr;
+
+        IShellItemArray* results = nullptr;
+        if (SUCCEEDED(hr) && SUCCEEDED(dialog->GetResults(&results)) &&
+            results && !g_exitRequested) {
+            if (!EnsureDirectory(dir)) {
+                Wh_Log(L"Couldn't create %s", dir.c_str());
+            }
+            DWORD count = 0;
+            results->GetCount(&count);
+            for (DWORD k = 0; k < count; k++) {
+                IShellItem* picked = nullptr;
+                PWSTR path = nullptr;
+                if (FAILED(results->GetItemAt(k, &picked)) || !picked) {
+                    continue;
+                }
+                if (SUCCEEDED(picked->GetDisplayName(SIGDN_FILESYSPATH,
+                                                     &path)) &&
+                    path) {
+                    std::wstring source = path;
+                    CoTaskMemFree(path);
+                    const wchar_t* ext = PathFindExtensionW(source.c_str());
+                    std::wstring fileName = PathFindFileNameW(source.c_str());
+                    bool isShortcut = _wcsicmp(ext, L".lnk") == 0 ||
+                                      _wcsicmp(ext, L".url") == 0 ||
+                                      _wcsicmp(ext, L".appref-ms") == 0;
+                    if (isShortcut) {
+                        // A copy of the shortcut, so it keeps its icon and
+                        // arguments.
+                        std::wstring dest = UniquePath(dir, fileName);
+                        if (!dest.empty() &&
+                            CopyFileW(source.c_str(), dest.c_str(), TRUE)) {
+                            added++;
+                        }
+                    } else {
+                        // A new shortcut to the program or file.
+                        std::wstring stem = fileName.substr(
+                            0, PathFindExtensionW(fileName.c_str()) -
+                                   fileName.c_str());
+                        std::wstring dest = UniquePath(dir, stem + L".lnk");
+                        IShellLinkW* link = nullptr;
+                        if (!dest.empty() &&
+                            SUCCEEDED(CoCreateInstance(
+                                CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&link))) &&
+                            link) {
+                            std::wstring workDir = source;
+                            PathRemoveFileSpecW(workDir.data());
+                            workDir.resize(wcslen(workDir.c_str()));
+                            link->SetPath(source.c_str());
+                            link->SetWorkingDirectory(workDir.c_str());
+                            if (SaveShortcut(link, dest)) {
+                                added++;
+                            }
+                            link->Release();
+                        }
+                    }
+                }
+                picked->Release();
+            }
+            results->Release();
+        } else if (results) {
+            results->Release();
+        }
+        dialog->Release();
+    }
+
+    Wh_Log(L"Added %d apps to %s", added, dir.c_str());
+    if (!g_exitRequested) {
+        RequestReopen(number, hasAnchor ? &anchor : nullptr);
+    }
+}
+
+// Deletes an entry of the folder on disk (to the Recycle Bin).
+void RemoveFromFolder(int folderIndex, int itemIndex) {
+    if (folderIndex < 0 || folderIndex >= static_cast<int>(g_folders.size())) {
+        return;
+    }
+    const Folder& folder = *g_folders[folderIndex];
+    if (itemIndex < 0 || itemIndex >= static_cast<int>(folder.items.size()) ||
+        folder.items[itemIndex]->diskPath.empty()) {
+        return;
+    }
+    std::wstring path = folder.items[itemIndex]->diskPath;
+    const int number = folder.number;
+    bool hasAnchor = g_popup.hwnd && g_popup.folder == folderIndex;
+    POINT anchor = g_popup.anchor;
+    ClosePopup(false);
+
+    const wchar_t* ext = PathFindExtensionW(path.c_str());
+    bool isShortcut = _wcsicmp(ext, L".lnk") == 0 ||
+                      _wcsicmp(ext, L".url") == 0 ||
+                      _wcsicmp(ext, L".appref-ms") == 0;
+    bool removed = false;
+    {
+        ModalScope modal;
+        std::wstring from = path;
+        from.push_back(L'\0');  // The list ends with two nulls.
+        SHFILEOPSTRUCTW op = {};
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.c_str();
+        // Shortcuts go without asking; anything else asks first.
+        op.fFlags = FOF_ALLOWUNDO |
+                    (isShortcut ? FOF_NOCONFIRMATION | FOF_SILENT : 0);
+        removed = SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+    }
+    if (removed && !g_exitRequested) {
+        RequestReopen(number, hasAnchor ? &anchor : nullptr);
+    }
+}
+
+void OpenDiskFolder(int folderIndex) {
+    if (folderIndex < 0 || folderIndex >= static_cast<int>(g_folders.size())) {
+        return;
+    }
+    std::wstring dir = g_folders[folderIndex]->diskDir;
+    ClosePopup();
+    if (!EnsureDirectory(dir)) {
+        Wh_Log(L"Couldn't create %s", dir.c_str());
+        return;
+    }
+    SHELLEXECUTEINFOW sei = {sizeof(sei)};
+    sei.lpFile = dir.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei)) {
+        Wh_Log(L"Couldn't open %s, error %u", dir.c_str(), GetLastError());
+    }
+}
+
+void OpenWindhawk();
+
+// Right-click on an empty spot of the folder.
+void ShowFolderMenu(POINT screenPt) {
+    if (!PopupFolderValid()) {
+        return;
+    }
+    const int folderIndex = g_popup.folder;
+
+    enum { kAdd = 1, kOpenFolder, kSettings };
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, kAdd, L"Add apps...");
+    AppendMenuW(menu, MF_STRING, kOpenFolder, L"Open folder in File Explorer");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kSettings, L"Change settings");
+
+    int command;
+    {
+        ModalScope modal;
+        command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                 screenPt.x, screenPt.y, 0, g_popup.hwnd,
+                                 nullptr);
+    }
+    DestroyMenu(menu);
+    if (g_exitRequested) {
+        return;
+    }
+
+    switch (command) {
+        case kAdd:
+            AddAppsToFolder(folderIndex);
+            break;
+        case kOpenFolder:
+            OpenDiskFolder(folderIndex);
+            break;
+        case kSettings:
+            OpenWindhawk();
+            break;
+    }
 }
 
 void ShowItemMenu(int index, POINT screenPt) {
@@ -2058,10 +2817,22 @@ void ShowItemMenu(int index, POINT screenPt) {
         return;
     }
     const Item& item = *folder.items[index];
+    const int folderIndex = g_popup.folder;
+    HWND open = SwitchTarget(index);
 
-    enum { kOpen = 1, kRunAsAdmin, kOpenLocation };
+    enum {
+        kOpen = 1,
+        kOpenNew,
+        kRunAsAdmin,
+        kOpenLocation,
+        kRemove,
+        kAdd,
+    };
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, kOpen, L"Open");
+    AppendMenuW(menu, MF_STRING, kOpen, open ? L"Switch to" : L"Open");
+    if (open) {
+        AppendMenuW(menu, MF_STRING, kOpenNew, L"Open new window");
+    }
     if (!item.isUrl) {
         AppendMenuW(menu, MF_STRING, kRunAsAdmin, L"Run as administrator");
     }
@@ -2070,17 +2841,43 @@ void ShowItemMenu(int index, POINT screenPt) {
     if (hasLocation) {
         AppendMenuW(menu, MF_STRING, kOpenLocation, L"Open file location");
     }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (!item.diskPath.empty()) {
+        AppendMenuW(menu, MF_STRING, kRemove, L"Remove from folder");
+    }
+    AppendMenuW(menu, MF_STRING, kAdd, L"Add apps...");
     SetMenuDefaultItem(menu, kOpen, FALSE);
 
-    int command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+    int command;
+    {
+        // A reload or exit waits until the menu is closed, so the folder
+        // and the item stay valid.
+        ModalScope modal;
+        command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                  screenPt.x, screenPt.y, 0, g_popup.hwnd,
                                  nullptr);
+    }
     DestroyMenu(menu);
+    if (g_exitRequested) {
+        return;
+    }
+
+    if (command == kRemove) {
+        RemoveFromFolder(folderIndex, index);
+        return;
+    }
+    if (command == kAdd) {
+        AddAppsToFolder(folderIndex);
+        return;
+    }
 
     // The folder may have closed (or started closing) while the menu was
-    // open. The item stays valid: folders only change on this thread.
+    // open.
     if (!g_popup.hwnd || g_popup.closing) {
-        if (command == kOpen || command == kRunAsAdmin) {
+        if (command == kOpen && open && IsWindow(open)) {
+            SwitchToWindow(open);
+        } else if (command == kOpen || command == kOpenNew ||
+                   command == kRunAsAdmin) {
             LaunchItem(item, command == kRunAsAdmin);
         } else if (command == kOpenLocation) {
             SHOpenFolderAndSelectItems(item.pidl, 0, nullptr, 0);
@@ -2091,6 +2888,9 @@ void ShowItemMenu(int index, POINT screenPt) {
     switch (command) {
         case kOpen:
             ActivateItem(index, false);
+            break;
+        case kOpenNew:
+            ActivateItem(index, false, true);
             break;
         case kRunAsAdmin:
             ActivateItem(index, true);
@@ -2107,6 +2907,36 @@ void ShowItemMenu(int index, POINT screenPt) {
     }
 }
 
+// Scrolls so the slot's row is in view.
+void EnsureSlotVisible(int slot) {
+    if (slot < 0) {
+        return;
+    }
+    const Layout& l = g_popup.layout;
+    int row = slot / std::max(l.cols, 1);
+    if (row < g_popup.scrollRow) {
+        g_popup.scrollRow = row;
+    } else if (row >= g_popup.scrollRow + l.viewRows) {
+        g_popup.scrollRow = row - l.viewRows + 1;
+    }
+    g_popup.scrollRow = std::clamp(g_popup.scrollRow, 0, MaxScrollRow());
+}
+
+void ScrollRows(int delta) {
+    int row = std::clamp(g_popup.scrollRow + delta, 0, MaxScrollRow());
+    if (row == g_popup.scrollRow) {
+        return;
+    }
+    g_popup.scrollRow = row;
+    // What's under the mouse changed.
+    POINT pt;
+    GetCursorPos(&pt);
+    ScreenToClient(g_popup.hwnd, &pt);
+    g_popup.hover = PopupHitTest(pt.x, pt.y);
+    g_popup.pressed = kHitNone;
+    InvalidatePopup();
+}
+
 void MoveKeySelection(int dx, int dy) {
     int count = static_cast<int>(g_popup.visible.size());
     if (count == 0) {
@@ -2121,6 +2951,7 @@ void MoveKeySelection(int dx, int dy) {
     }
     g_popup.keySel = std::clamp(sel, 0, count - 1);
     g_popup.hover = kHitNone;
+    EnsureSlotVisible(g_popup.keySel);
     InvalidatePopup();
 }
 
@@ -2160,6 +2991,10 @@ void OpenWindhawk() {
     if (!ShellExecuteExW(&sei)) {
         Wh_Log(L"Couldn't open Windhawk, error %u", GetLastError());
     }
+}
+
+bool ShiftDown() {
+    return (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 }
 
 bool CtrlShiftDown() {
@@ -2236,9 +3071,11 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam,
             int pressed = g_popup.pressed;
             g_popup.pressed = kHitNone;
             if (hit >= 0 && hit == pressed) {
-                ActivateSlot(hit, CtrlShiftDown());
+                ActivateSlot(hit, CtrlShiftDown(), ShiftDown());
             } else if (hit == kHitEdit && pressed == kHitEdit) {
                 OpenWindhawk();
+            } else if (hit == kHitAdd && pressed == kHitAdd) {
+                AddAppsToFolder(g_popup.folder);
             } else {
                 g_popup.caretOn = true;
                 InvalidatePopup();
@@ -2251,10 +3088,37 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                 return 0;
             }
             int hit = PopupHitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ClientToScreen(hwnd, &pt);
             if (hit >= 0) {
-                POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-                ClientToScreen(hwnd, &pt);
                 ShowItemMenu(g_popup.visible[hit], pt);
+            } else if (hit == kHitNone) {
+                ShowFolderMenu(pt);
+            }
+            return 0;
+        }
+
+        case WM_MBUTTONUP: {
+            // Middle click: a new window, even if the app is open.
+            if (g_popup.closing) {
+                return 0;
+            }
+            int hit = PopupHitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            if (hit >= 0) {
+                ActivateSlot(hit, false, true);
+            }
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL: {
+            if (g_popup.closing) {
+                return 0;
+            }
+            g_popup.wheelDelta += GET_WHEEL_DELTA_WPARAM(wParam);
+            int rows = g_popup.wheelDelta / WHEEL_DELTA;
+            if (rows != 0) {
+                g_popup.wheelDelta -= rows * WHEEL_DELTA;
+                ScrollRows(-rows);
             }
             return 0;
         }
@@ -2314,12 +3178,28 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                 case VK_DOWN:
                     MoveKeySelection(0, 1);
                     return 0;
+                case VK_PRIOR:
+                    MoveKeySelection(0, -g_popup.layout.viewRows);
+                    return 0;
+                case VK_NEXT:
+                    MoveKeySelection(0, g_popup.layout.viewRows);
+                    return 0;
+                case VK_HOME:
+                case VK_END:
+                    if (!g_popup.visible.empty()) {
+                        g_popup.keySel =
+                            wParam == VK_HOME
+                                ? 0
+                                : static_cast<int>(g_popup.visible.size()) - 1;
+                        MoveKeySelection(0, 0);
+                    }
+                    return 0;
                 case VK_RETURN: {
                     int sel = g_popup.keySel >= 0  ? g_popup.keySel
                               : g_popup.hover >= 0 ? g_popup.hover
                               : g_popup.visible.size() == 1 ? 0
                                                             : kHitNone;
-                    ActivateSlot(sel, CtrlShiftDown());
+                    ActivateSlot(sel, CtrlShiftDown(), ShiftDown());
                     return 0;
                 }
             }
@@ -2378,7 +3258,60 @@ LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam,
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void ShowPopup(int index) {
+bool IsTaskbarWindow(HWND hwnd) {
+    WCHAR className[64];
+    return hwnd && GetClassNameW(hwnd, className, ARRAYSIZE(className)) &&
+           (_wcsicmp(className, L"Shell_TrayWnd") == 0 ||
+            _wcsicmp(className, L"Shell_SecondaryTrayWnd") == 0);
+}
+
+// Where the folder opens from: the mouse, if it's on a taskbar (a click on
+// the folder's button), else the middle of the taskbar on the mouse's
+// monitor (opened with the keyboard, like Win+number).
+POINT FindAnchor() {
+    POINT cursor;
+    GetCursorPos(&cursor);
+    std::vector<HWND> taskbars;
+    if (HWND main = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        taskbars.push_back(main);
+    }
+    HWND secondary = nullptr;
+    while ((secondary = FindWindowExW(nullptr, secondary,
+                                      L"Shell_SecondaryTrayWnd", nullptr))) {
+        taskbars.push_back(secondary);
+    }
+    for (HWND taskbar : taskbars) {
+        RECT rc;
+        if (GetWindowRect(taskbar, &rc) && PtInRect(&rc, cursor)) {
+            return cursor;
+        }
+    }
+    HWND under = GetAncestor(WindowFromPoint(cursor), GA_ROOT);
+    if (IsTaskbarWindow(under)) {
+        return cursor;
+    }
+    HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    HWND best = nullptr;
+    for (HWND taskbar : taskbars) {
+        if (MonitorFromWindow(taskbar, MONITOR_DEFAULTTONULL) == monitor) {
+            best = taskbar;
+            break;
+        }
+    }
+    if (!best && !taskbars.empty()) {
+        best = taskbars[0];
+    }
+    RECT rc;
+    if (!best || !GetWindowRect(best, &rc)) {
+        return cursor;
+    }
+    return {rc.left + (rc.right - rc.left) / 2,
+            rc.top + (rc.bottom - rc.top) / 2};
+}
+
+// reopen: opening again after a reload the folder asked for (apps added or
+// removed), at the same place and without checking the disk again.
+void ShowPopup(int index, bool reopen = false) {
     if (index < 0 || index >= static_cast<int>(g_folders.size())) {
         return;
     }
@@ -2406,8 +3339,21 @@ void ShowPopup(int index) {
         return;
     }
 
-    POINT anchor;
-    GetCursorPos(&anchor);
+    POINT anchor = reopen && g_reopenHasAnchor ? g_reopenAnchor : FindAnchor();
+    g_reopenHasAnchor = false;
+
+    // Apps added to or removed from the folder on disk since it was read:
+    // read everything again, then open.
+    if (!reopen) {
+        DWORD signature = 0;
+        ListDiskEntries(folder.diskDir, &signature);
+        if (signature != folder.diskSignature) {
+            Wh_Log(L"%s changed, reloading", folder.diskDir.c_str());
+            RequestReopen(folder.number, &anchor);
+            return;
+        }
+    }
+
     HMONITOR monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = {sizeof(mi)};
     GetMonitorInfoW(monitor, &mi);
@@ -2450,14 +3396,18 @@ void ShowPopup(int index) {
         }
     }
 
-    // Use more columns if the folder would be taller than the screen.
+    // Use more columns if the folder would be taller than the screen, and
+    // scroll what still doesn't fit.
     int columns = g_settings.columns;
-    Layout layout = ComputeLayout(folder, scale, columns);
     int workH = work.bottom - work.top;
     int workW = work.right - work.left;
+    Layout layout = ComputeLayout(folder, scale, columns, 0);
     while (layout.panelH > workH * 85 / 100 && columns < 12 &&
            layout.panelW < workW * 85 / 100) {
-        layout = ComputeLayout(folder, scale, ++columns);
+        layout = ComputeLayout(folder, scale, ++columns, 0);
+    }
+    if (layout.panelH > workH * 85 / 100) {
+        layout = ComputeLayout(folder, scale, columns, workH * 85 / 100);
     }
 
     int m = layout.shadow;
@@ -2529,7 +3479,11 @@ void ShowPopup(int index) {
     g_popup.folder = index;
     g_popup.light = IsLightTheme();
     g_popup.pos = {x, y};
+    g_popup.anchor = anchor;
     g_popup.layout = layout;
+    if (g_settings.showRunning || g_settings.switchToRunning) {
+        g_popup.running = FindOpenWindows(folder);
+    }
     g_popup.pivot = pivot;
     g_popup.backdrop = std::move(backdrop);
     g_popup.progress = g_settings.animation == Animation::None ? 1.0 : 0.0;
@@ -2636,7 +3590,7 @@ void SendIconicThumbnail(HWND hwnd, int maxW, int maxH) {
 void RequestReload() {
     if (!g_reloadPending) {
         g_reloadPending = true;
-        PostThreadMessageW(g_threadId, WM_APP_RELOAD, 0, 0);
+        PostControl(WM_APP_RELOAD);
     }
 }
 
@@ -2724,6 +3678,8 @@ void LoadSettings() {
                                                   : Animation::Zoom;
     g_settings.showSearch = Wh_GetIntSetting(L"showSearch") != 0;
     g_settings.closeAfterLaunch = Wh_GetIntSetting(L"closeAfterLaunch") != 0;
+    g_settings.showRunning = Wh_GetIntSetting(L"showRunning") != 0;
+    g_settings.switchToRunning = Wh_GetIntSetting(L"switchToRunning") != 0;
 }
 
 std::unique_ptr<Item> MakeItem(const std::wstring& line) {
@@ -2787,9 +3743,11 @@ std::unique_ptr<Item> MakeItem(const std::wstring& line) {
         }
     }
 
+    FindItemIdentity(*item);
     LoadItemIcon(*item);
     return item;
 }
+
 
 void DestroyFolders() {
     ClosePopup(false);
@@ -2818,42 +3776,59 @@ void BuildFolders() {
         std::wstring name = Trim(ReadStringSetting(L"folders[%d].name", i));
         std::wstring firstItem =
             Trim(ReadStringSetting(L"folders[%d].items[%d]", i, 0));
-        if (name.empty() && firstItem.empty()) {
+        std::wstring diskPath =
+            StripQuotes(Trim(ReadStringSetting(L"folders[%d].path", i)));
+        if (name.empty() && firstItem.empty() && diskPath.empty()) {
             break;
         }
 
         auto folder = std::make_unique<Folder>();
         folder->number = i + 1;
         folder->name = name.empty() ? L"Folder " + std::to_wstring(i + 1) : name;
+        folder->diskDir = diskPath.empty() ? DefaultDiskDir(folder->name)
+                                           : ExpandEnv(diskPath);
+        while (folder->diskDir.size() > 3 &&
+               (folder->diskDir.back() == L'\\' ||
+                folder->diskDir.back() == L'/')) {
+            folder->diskDir.pop_back();
+        }
 
-        DWORD hash = HashString(folder->name);
-        hash = HashString(light ? L"light" : L"dark", hash);
-        hash = HashString(
-            g_settings.buttonStyle == ButtonStyle::Wide ? L"wide" : L"square",
-            hash);
         for (int j = 0; j < kMaxItemsPerFolder; j++) {
             std::wstring line =
                 Trim(ReadStringSetting(L"folders[%d].items[%d]", i, j));
             if (line.empty()) {
                 break;
             }
-            hash = HashString(line, hash);
             if (auto item = MakeItem(line)) {
                 folder->items.push_back(std::move(item));
             }
         }
+        for (const std::wstring& path :
+             ListDiskEntries(folder->diskDir, &folder->diskSignature)) {
+            if (auto item = MakeItem(path)) {
+                item->diskPath = path;
+                folder->items.push_back(std::move(item));
+            }
+        }
 
-        // A new file name whenever the look changes, so the taskbar doesn't
-        // keep showing an old cached icon.
-        WCHAR fileName[64];
-        swprintf_s(fileName, L"folder-%d-%08X.ico", i + 1,
-                   static_cast<unsigned>(hash));
-        std::wstring iconPath = iconDir + L"\\" + fileName;
-        if (GetFileAttributesW(iconPath.c_str()) != INVALID_FILE_ATTRIBUTES ||
-            WriteTileIco(*folder, light, iconPath)) {
-            folder->iconPath = iconPath;
+        // The file name comes from the picture itself, so it changes
+        // whenever the tile does (an app's icon included) and the taskbar
+        // doesn't keep showing an old cached icon.
+        std::vector<BYTE> ico;
+        if (BuildTileIco(*folder, light, ico)) {
+            WCHAR fileName[64];
+            swprintf_s(fileName, L"folder-%d-%08X.ico", i + 1,
+                       static_cast<unsigned>(HashBytes(ico)));
+            std::wstring iconPath = iconDir + L"\\" + fileName;
+            if (GetFileAttributesW(iconPath.c_str()) !=
+                    INVALID_FILE_ATTRIBUTES ||
+                WriteFileBytes(iconPath, ico)) {
+                folder->iconPath = iconPath;
+            } else {
+                Wh_Log(L"Couldn't write %s", iconPath.c_str());
+            }
         } else {
-            Wh_Log(L"Couldn't write %s", iconPath.c_str());
+            Wh_Log(L"Couldn't draw the tile of folder %d", i + 1);
         }
 
         UINT dpi = GetDpiForSystem();
@@ -2910,21 +3885,63 @@ void BuildFolders() {
 // Listener window
 // ---------------------------------------------------------------------------
 
-void OpenFolderByNumber(int number) {
+void OpenFolderByNumber(int number, bool reopen) {
     for (size_t i = 0; i < g_folders.size(); i++) {
         if (g_folders[i]->number == number) {
-            ShowPopup(static_cast<int>(i));
+            ShowPopup(static_cast<int>(i), reopen);
             return;
         }
     }
     Wh_Log(L"No folder number %d", number);
 }
 
+void ReloadNow() {
+    g_reloadPending = false;
+    DestroyFolders();
+    BuildFolders();
+    int number = g_openAfterReload;
+    g_openAfterReload = 0;
+    HWND control = g_controlWindow;
+    if (number > 0 && control) {
+        PostMessageW(control, WM_APP_OPEN_FOLDER, number, 1);
+    }
+}
+
+void ExitNow() {
+    DestroyFolders();
+    PostQuitMessage(0);
+}
+
 LRESULT CALLBACK ListenerWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                                  LPARAM lParam) {
     switch (msg) {
         case WM_APP_OPEN_FOLDER:
-            OpenFolderByNumber(static_cast<int>(wParam));
+            if (g_modalDepth == 0) {
+                OpenFolderByNumber(static_cast<int>(wParam), lParam == 1);
+            }
+            return 0;
+
+        case WM_APP_RELOAD:
+            if (g_modalDepth > 0) {
+                g_deferredReload = true;
+            } else {
+                ReloadNow();
+            }
+            return 0;
+
+        case WM_APP_EXIT:
+            g_exitRequested = true;
+            if (g_modalDepth > 0) {
+                // Close the menu or dialog that's open; the exit follows
+                // once it's gone.
+                g_deferredExit = true;
+                EndMenu();
+                if (g_activeDialog) {
+                    g_activeDialog->Close(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+                }
+            } else {
+                ExitNow();
+            }
             return 0;
 
         case WM_SETTINGCHANGE:
@@ -2963,11 +3980,13 @@ DWORD WINAPI UiThread(LPVOID) {
     lc.lpszClassName = kListenerClass;
     RegisterClassExW(&lc);
 
-    // A hidden window that hears theme changes and the "open this folder"
-    // message from the launch hook. It's never shown.
+    // A hidden window that hears theme changes, reload and exit requests
+    // and the "open this folder" message from the launch hook. It's never
+    // shown.
     HWND listener = CreateWindowExW(WS_EX_TOOLWINDOW, kListenerClass, L"",
                                     WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
                                     g_module, nullptr);
+    g_controlWindow = listener;
 
     WNDCLASSEXW pc = {sizeof(pc)};
     pc.lpfnWndProc = PopupWndProc;
@@ -2985,16 +4004,14 @@ DWORD WINAPI UiThread(LPVOID) {
     g_listener = listener;
 
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        // Only if the listener window couldn't be created.
         if (!msg.hwnd) {
             if (msg.message == WM_APP_RELOAD) {
-                g_reloadPending = false;
-                DestroyFolders();
-                BuildFolders();
+                ReloadNow();
                 continue;
             }
             if (msg.message == WM_APP_EXIT) {
-                DestroyFolders();
-                PostQuitMessage(0);
+                ExitNow();
                 continue;
             }
         }
@@ -3003,6 +4020,7 @@ DWORD WINAPI UiThread(LPVOID) {
     }
 
     g_listener = nullptr;
+    g_controlWindow = nullptr;
     DestroyFolders();
     if (listener) {
         DestroyWindow(listener);
@@ -3119,7 +4137,7 @@ void Wh_ModUninit() {
     Wh_Log(L">");
 
     if (g_thread) {
-        PostThreadMessageW(g_threadId, WM_APP_EXIT, 0, 0);
+        PostControl(WM_APP_EXIT);
         WaitForSingleObject(g_thread, INFINITE);
         CloseHandle(g_thread);
         g_thread = nullptr;
@@ -3134,6 +4152,6 @@ void Wh_ModSettingsChanged() {
     Wh_Log(L">");
 
     if (g_threadId) {
-        PostThreadMessageW(g_threadId, WM_APP_RELOAD, 0, 0);
+        PostControl(WM_APP_RELOAD);
     }
 }
