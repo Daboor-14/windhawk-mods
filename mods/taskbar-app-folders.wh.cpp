@@ -90,17 +90,17 @@ to the old one.
 
 ## Looks
 
-- **Wide folder buttons (Windows 11):** the folder's taskbar button gets
+- **Wide** (the default, Windows 11): the folder's taskbar button gets
   wider and shows two big app icons and four small ones, like a big folder
-  on a phone's home screen. The folder's name shows when you hover over it.
-  Turn it off to get a normal square button. On Windows 10 the button is
-  always square.
-- **Folder button style:**
-  - **Big and small** (the default) looks like a category in a phone's App
-    Library: the first three apps big, and the next four small together in
-    the fourth corner.
-  - **A grid of small icons** shows up to nine apps in a rounded square
-    (four on a small taskbar).
+  on a phone's home screen. **Click one of the big icons to open that app**
+  right away; click the small ones to open the folder. The background
+  follows the taskbar's light or dark look. The folder's name shows when
+  you hover over it.
+- **Square** is a normal taskbar button with a grid of up to nine small
+  app icons (four on a small taskbar).
+- On Windows 10, where buttons are always square, **Wide** shows the first
+  three apps big and the next four small in the fourth corner, like a
+  phone's App Library.
 - **Open folder background:** frosted glass blurs whatever is behind the
   folder when it opens. Solid uses a plain color.
 - **Opening animation:** grow out of the taskbar, fade in, or none. The
@@ -201,9 +201,13 @@ on Windows 10, and each folder can sit anywhere between your pinned apps.
   - window: Buttons the mod adds by itself (they look like open apps)
 - buttonStyle: wide
   $name: Folder button style
+  $description: >-
+    Wide works on Windows 11: a click on one of the two big icons opens that
+    app, anywhere else opens the folder. On Windows 10 it's a square with
+    three big icons and four small ones
   $options:
-  - wide: Big and small icons, like a phone's App Library
-  - square: A grid of small icons
+  - wide: Wide, two big icons and four small, like a phone's big folder
+  - square: Square, a grid of small icons
 - background: glass
   $name: Open folder background
   $options:
@@ -229,12 +233,6 @@ on Windows 10, and each folder can sit anywhere between your pinned apps.
   - auto: Follow Windows (light or dark taskbar)
   - dark: Dark
   - light: Light
-- wideButtons: true
-  $name: Wide folder buttons (Windows 11)
-  $description: >-
-    Makes each pinned folder's taskbar button wide, with two big app icons and
-    four small ones, like a phone's big folder. On Windows 10 the button stays
-    square
 - closeAfterLaunch: true
   $name: Close the folder after opening an app
 - showRunning: true
@@ -268,7 +266,9 @@ on Windows 10, and each folder can sit anywhere between your pinned apps.
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
+#include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.h>
@@ -528,8 +528,14 @@ std::atomic<HMONITOR> g_keepTaskbarMonitor{nullptr};
 // Written by the UI thread, read on the taskbar's thread.
 std::mutex g_wideTilesMutex;
 std::map<int, std::wstring> g_wideTileUris;
+std::map<int, int> g_wideTileItemCounts;  // To know if a big icon has an app.
 
 constexpr UINT WM_APP_REFRESH_TILES = WM_APP + 6;
+// wParam: folder number. lParam: the app's index in the folder.
+constexpr UINT WM_APP_LAUNCH_ITEM = WM_APP + 7;
+// When a big icon was last clicked, to keep the folder from also opening if
+// the taskbar button gets the click too.
+std::atomic<DWORD> g_bigIconClickTick{0};
 void RefreshTaskbarTiles();
 
 // Menus and dialogs run their own message loops. A reload or exit that
@@ -941,14 +947,16 @@ float WideTileWidth(float height) {
 }
 
 void DrawWideTile(Gdiplus::Graphics& g, const Folder& folder, float x,
-                  float y, float height, bool light) {
+                  float y, float height, bool light, bool background = true) {
     SetQuality(g);
     float pad = height * 0.12f;
     float gap = height * 0.06f;
     float big = height - 2 * pad;
-    FillTileBackground(
-        g, Gdiplus::RectF(x, y, WideTileWidth(height), height), height * 0.3f,
-        light);
+    if (background) {
+        FillTileBackground(
+            g, Gdiplus::RectF(x, y, WideTileWidth(height), height),
+            height * 0.3f, light);
+    }
     DrawItemIcon(g, folder, 0, x + pad, y + pad, big);
     DrawItemIcon(g, folder, 1, x + pad + big + gap, y + pad, big);
     float sx = x + pad + 2 * (big + gap);
@@ -3872,7 +3880,7 @@ void LoadSettings() {
     g_settings.showSearch = Wh_GetIntSetting(L"showSearch") != 0;
     g_settings.closeAfterLaunch = Wh_GetIntSetting(L"closeAfterLaunch") != 0;
     g_settings.showRunning = Wh_GetIntSetting(L"showRunning") != 0;
-    g_settings.wideButtons = Wh_GetIntSetting(L"wideButtons") != 0;
+    g_settings.wideButtons = g_settings.buttonStyle == ButtonStyle::Wide;
     g_settings.switchToRunning = Wh_GetIntSetting(L"switchToRunning") != 0;
 }
 
@@ -3971,6 +3979,7 @@ std::wstring MakeFileUri(const std::wstring& path) {
 // tells the taskbar.
 void UpdateWideTiles(const std::wstring& iconDir, bool light) {
     std::map<int, std::wstring> uris;
+    std::map<int, int> counts;
     std::vector<std::wstring> keep;
     if (g_settings.wideButtons) {
         // Drawn big, so it stays sharp on high-DPI screens.
@@ -3984,8 +3993,9 @@ void UpdateWideTiles(const std::wstring& iconDir, bool light) {
                 {
                     Gdiplus::Graphics g(&bitmap);
                     g.Clear(Gdiplus::Color(0, 0, 0, 0));
+                    // The taskbar draws the background, in its own colors.
                     DrawWideTile(g, *folder, 0, 0, static_cast<float>(kHeight),
-                                 light);
+                                 light, false);
                 }
                 if (!EncodePng(bitmap, png)) {
                     continue;
@@ -3998,6 +4008,8 @@ void UpdateWideTiles(const std::wstring& iconDir, bool light) {
             if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES ||
                 WriteFileBytes(path, png)) {
                 uris[folder->number] = MakeFileUri(path);
+                counts[folder->number] =
+                    static_cast<int>(folder->items.size());
                 keep.push_back(path);
             }
         }
@@ -4023,6 +4035,7 @@ void UpdateWideTiles(const std::wstring& iconDir, bool light) {
     {
         std::lock_guard<std::mutex> lock(g_wideTilesMutex);
         g_wideTileUris = std::move(uris);
+        g_wideTileItemCounts = std::move(counts);
     }
     RefreshTaskbarTiles();
 }
@@ -4179,6 +4192,28 @@ void OpenFolderByNumber(int number, bool reopen) {
     Wh_Log(L"No folder number %d", number);
 }
 
+// A big icon on a wide folder button was clicked: open that app, or switch
+// to it if it's open.
+void LaunchFolderItem(int number, int index) {
+    const Folder* folder = FindFolderByNumber(number);
+    if (!folder || index < 0 ||
+        index >= static_cast<int>(folder->items.size())) {
+        return;
+    }
+    if (g_popup.hwnd) {
+        ClosePopup();
+    }
+    const Item& item = *folder->items[index];
+    if (g_settings.switchToRunning) {
+        std::vector<HWND> open = FindOpenWindows(*folder);
+        if (index < static_cast<int>(open.size()) && open[index]) {
+            SwitchToWindow(open[index]);
+            return;
+        }
+    }
+    LaunchItem(item, false);
+}
+
 void ReloadNow() {
     g_reloadPending = false;
     DestroyFolders();
@@ -4215,6 +4250,13 @@ LRESULT CALLBACK ListenerWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
         case WM_APP_REFRESH_TILES:
             RefreshTaskbarTiles();
+            return 0;
+
+        case WM_APP_LAUNCH_ITEM:
+            if (g_modalDepth == 0) {
+                LaunchFolderItem(static_cast<int>(wParam),
+                                 static_cast<int>(lParam));
+            }
             return 0;
 
         case WM_APP_EXIT:
@@ -4374,6 +4416,13 @@ BOOL WINAPI CreateProcessInternalW_Hook(
     HWND listener = g_listener;
     if (listener) {
         int number = FolderNumberFromLaunch(lpApplicationName, lpCommandLine);
+        if (number > 0 && GetTickCount() - g_bigIconClickTick < 1000) {
+            // The click was on a big icon of the wide button, which opened
+            // its app; don't open the folder too.
+            Wh_Log(L"Not opening folder %d after a big icon click", number);
+            SetLastError(ERROR_CANCELLED);
+            return FALSE;
+        }
         if (number > 0 &&
             PostMessageW(listener, WM_APP_OPEN_FOLDER, number, 0)) {
             // Open the folder instead of File Explorer. Windows stays quiet
@@ -4468,9 +4517,9 @@ struct TileTag {
     std::wstring uri;
 };
 
-TileTag ReadTileTag(wux::Controls::Image const& image) {
+TileTag ReadTileTag(wux::FrameworkElement const& tile) {
     TileTag tag;
-    auto text = winrt::unbox_value_or<winrt::hstring>(image.Tag(), L"");
+    auto text = winrt::unbox_value_or<winrt::hstring>(tile.Tag(), L"");
     std::wstring s{text};
     size_t a = s.find(L'|');
     size_t b = a == std::wstring::npos ? a : s.find(L'|', a + 1);
@@ -4487,19 +4536,19 @@ TileTag ReadTileTag(wux::Controls::Image const& image) {
     return tag;
 }
 
-void WriteTileTag(wux::Controls::Image const& image, const TileTag& tag) {
+void WriteTileTag(wux::FrameworkElement const& tile, const TileTag& tag) {
     std::wstring s = std::to_wstring(tag.columnWidth) + L"|" +
                      std::to_wstring(tag.columnUnit) + L"|" +
                      (std::isnan(tag.panelWidth)
                           ? std::wstring(L"nan")
                           : std::to_wstring(tag.panelWidth)) +
                      L"|" + tag.uri;
-    image.Tag(winrt::box_value(winrt::hstring(s)));
+    tile.Tag(winrt::box_value(winrt::hstring(s)));
 }
 
 void RemoveTile(wux::Controls::Grid const& iconPanel,
-                wux::Controls::Image const& image) {
-    TileTag tag = ReadTileTag(image);
+                wux::Controls::Border const& tile) {
+    TileTag tag = ReadTileTag(tile);
     auto columns = iconPanel.ColumnDefinitions();
     if (columns.Size() > 0) {
         columns.GetAt(0).Width(wux::GridLength{
@@ -4514,9 +4563,119 @@ void RemoveTile(wux::Controls::Grid const& iconPanel,
         icon.ClearValue(wux::UIElement::OpacityProperty());
     }
     uint32_t index;
-    if (iconPanel.Children().IndexOf(image, index)) {
+    if (iconPanel.Children().IndexOf(tile, index)) {
         iconPanel.Children().RemoveAt(index);
     }
+}
+
+// The big icon under a point of the tile (0 or 1), or -1 for the small
+// icons, which open the folder. x is in the tile, whose layout is the one
+// DrawWideTile draws, scaled to the tile's height.
+int BigIconAt(wux::FrameworkElement const& tile, double x) {
+    double height = tile.ActualHeight();
+    if (!(height > 0)) {
+        return -1;
+    }
+    double r = x / height;  // In heights, like DrawWideTile's sizes.
+    const double pad = 0.12, gap = 0.06, big = 1 - 2 * pad;
+    if (r < pad + big + gap / 2) {
+        return 0;
+    }
+    if (r < pad + 2 * big + gap * 1.5) {
+        return 1;
+    }
+    return -1;
+}
+
+int g_pressedBigIcon = -1;
+
+// A click on one of the two big icons opens that app, like a big folder on
+// a phone; a click anywhere else opens the folder.
+void AddTileClickHandlers(wux::Controls::Border const& tile,
+                          wux::FrameworkElement const& button) {
+    winrt::weak_ref<wux::FrameworkElement> weakButton =
+        winrt::make_weak(button);
+
+    tile.PointerPressed([weakButton](
+                            winrt::Windows::Foundation::IInspectable const&
+                                sender,
+                            wux::Input::PointerRoutedEventArgs const& args) {
+        auto element = sender.try_as<wux::FrameworkElement>();
+        auto button = weakButton.get();
+        if (!element || !button) {
+            return;
+        }
+        auto point = args.GetCurrentPoint(element);
+        if (!point.Properties().IsLeftButtonPressed()) {
+            return;
+        }
+        int number = ButtonFolderNumber(button);
+        int index = BigIconAt(element, point.Position().X);
+        if (number <= 0 || index < 0) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_wideTilesMutex);
+            auto it = g_wideTileItemCounts.find(number);
+            if (it == g_wideTileItemCounts.end() || index >= it->second) {
+                return;  // No app there: open the folder.
+            }
+        }
+        // Handled: the taskbar button doesn't get the click.
+        args.Handled(true);
+        g_bigIconClickTick = GetTickCount();
+        g_pressedBigIcon = index;
+        element.CapturePointer(args.Pointer());
+        element.Opacity(0.7);
+    });
+
+    tile.PointerReleased([weakButton](
+                             winrt::Windows::Foundation::IInspectable const&
+                                 sender,
+                             wux::Input::PointerRoutedEventArgs const& args) {
+        auto element = sender.try_as<wux::FrameworkElement>();
+        if (!element || g_pressedBigIcon < 0) {
+            return;
+        }
+        int pressed = g_pressedBigIcon;
+        g_pressedBigIcon = -1;
+        args.Handled(true);
+        element.ReleasePointerCapture(args.Pointer());
+        element.ClearValue(wux::UIElement::OpacityProperty());
+
+        auto button = weakButton.get();
+        if (!button) {
+            return;
+        }
+        auto position = args.GetCurrentPoint(element).Position();
+        bool inside = position.Y >= 0 && position.Y <= element.ActualHeight();
+        if (!inside || BigIconAt(element, position.X) != pressed) {
+            return;  // Moved away: cancelled.
+        }
+        int number = ButtonFolderNumber(button);
+        HWND control = g_controlWindow;
+        g_bigIconClickTick = GetTickCount();
+        if (number > 0 && control) {
+            PostMessageW(control, WM_APP_LAUNCH_ITEM, number, pressed);
+        }
+    });
+
+    tile.PointerCaptureLost(
+        [](winrt::Windows::Foundation::IInspectable const& sender,
+           wux::Input::PointerRoutedEventArgs const&) {
+            g_pressedBigIcon = -1;
+            if (auto element = sender.try_as<wux::FrameworkElement>()) {
+                element.ClearValue(wux::UIElement::OpacityProperty());
+            }
+        });
+}
+
+// A soft rounded background in the taskbar's own light or dark look.
+winrt::Windows::UI::Color TileBackgroundColor(
+    wux::FrameworkElement const& button) {
+    bool light = button.ActualTheme() == wux::ElementTheme::Light;
+    return light ? winrt::Windows::UI::Color{0x12, 0, 0, 0}
+                 : winrt::Windows::UI::Color{0x1C, 0xFF, 0xFF, 0xFF};
 }
 
 // Gives the button its folder's wide tile, or takes it away if it isn't a
@@ -4527,8 +4686,8 @@ void UpdateButtonTile(wux::FrameworkElement const& button) {
     if (!iconPanel) {
         return;
     }
-    auto image = FindChildByName(iconPanel, kTileImageName)
-                     .try_as<wux::Controls::Image>();
+    auto tile = FindChildByName(iconPanel, kTileImageName)
+                    .try_as<wux::Controls::Border>();
 
     std::wstring uri;
     if (!g_unloadingTiles) {
@@ -4542,8 +4701,8 @@ void UpdateButtonTile(wux::FrameworkElement const& button) {
         }
     }
     if (uri.empty()) {
-        if (image) {
-            RemoveTile(iconPanel, image);
+        if (tile) {
+            RemoveTile(iconPanel, tile);
         }
         return;
     }
@@ -4561,7 +4720,7 @@ void UpdateButtonTile(wux::FrameworkElement const& button) {
     double columnW = tileW + 8;
 
     auto columns = iconPanel.ColumnDefinitions();
-    if (!image) {
+    if (!tile) {
         TileTag tag;
         if (columns.Size() > 0) {
             auto width = columns.GetAt(0).Width();
@@ -4569,31 +4728,44 @@ void UpdateButtonTile(wux::FrameworkElement const& button) {
             tag.columnUnit = static_cast<int>(width.GridUnitType);
         }
         tag.panelWidth = iconPanel.Width();
-        image = wux::Controls::Image();
-        image.Name(kTileImageName);
+
+        wux::Controls::Image image;
         image.IsHitTestVisible(false);
         image.Stretch(wux::Media::Stretch::Uniform);
-        image.HorizontalAlignment(wux::HorizontalAlignment::Center);
-        image.VerticalAlignment(wux::VerticalAlignment::Center);
-        wux::Controls::Grid::SetColumn(image, 0);
-        WriteTileTag(image, tag);
-        iconPanel.Children().Append(image);
+
+        tile = wux::Controls::Border();
+        tile.Name(kTileImageName);
+        tile.HorizontalAlignment(wux::HorizontalAlignment::Center);
+        tile.VerticalAlignment(wux::VerticalAlignment::Center);
+        tile.Child(image);
+        wux::Controls::Grid::SetColumn(tile, 0);
+        WriteTileTag(tile, tag);
+        AddTileClickHandlers(tile, button);
+        iconPanel.Children().Append(tile);
 
         std::lock_guard<std::mutex> lock(g_tiledButtonsMutex);
         g_tiledButtons.push_back(winrt::make_weak(button));
     }
 
-    TileTag tag = ReadTileTag(image);
-    if (tag.uri != uri) {
+    auto image = tile.Child().try_as<wux::Controls::Image>();
+    TileTag tag = ReadTileTag(tile);
+    if (image && tag.uri != uri) {
         wux::Media::Imaging::BitmapImage bitmap;
         bitmap.UriSource(winrt::Windows::Foundation::Uri(uri));
         image.Source(bitmap);
         tag.uri = uri;
-        WriteTileTag(image, tag);
+        WriteTileTag(tile, tag);
     }
-    if (image.Width() != tileW) {
-        image.Width(tileW);
-        image.Height(tileH);
+    if (tile.Width() != tileW) {
+        tile.Width(tileW);
+        tile.Height(tileH);
+        tile.CornerRadius(wux::CornerRadiusHelper::FromUniformRadius(
+            std::round(tileH * 0.3)));
+    }
+    auto color = TileBackgroundColor(button);
+    auto brush = tile.Background().try_as<wux::Media::SolidColorBrush>();
+    if (!brush || brush.Color() != color) {
+        tile.Background(wux::Media::SolidColorBrush(color));
     }
     if (columns.Size() > 0) {
         auto width = columns.GetAt(0).Width();
