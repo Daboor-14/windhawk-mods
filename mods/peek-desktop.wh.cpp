@@ -255,6 +255,7 @@ std::atomic<bool> g_peeking{false};
 ULONGLONG g_ignoreRestoreUntil = 0;
 std::vector<HWND> g_trackedWindows;
 HWINEVENTHOOK g_foregroundHook = nullptr;
+HWINEVENTHOOK g_moveSizeHook = nullptr;
 HWND g_lastForeground = nullptr;
 // How the current peek hid the windows: Explorer's Show Desktop toggle
 // (all monitors), or minimizing the clicked monitor's windows itself.
@@ -873,10 +874,13 @@ bool ComputeFlyTarget(HWND hwnd, const RECT& rect,
     return false;
 }
 
+// Position and size, so a window that resized itself meanwhile (e.g.
+// a scaling change) comes back exactly as it was.
 void MoveWindowAsync(HWND hwnd, const RECT& rect) {
-    SetWindowPos(hwnd, nullptr, rect.left, rect.top, 0, 0,
-                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
-                     SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    SetWindowPos(hwnd, nullptr, rect.left, rect.top,
+                 rect.right - rect.left, rect.bottom - rect.top,
+                 SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE |
+                     SWP_ASYNCWINDOWPOS);
 }
 
 HWND CreateOverlay(RECT* bounds) {
@@ -920,12 +924,60 @@ void SetThumbnailRect(HTHUMBNAIL thumbnail, RECT rect, const RECT& bounds) {
     DwmUpdateThumbnailProperties(thumbnail, &props);
 }
 
-// Wait for the next frame on screen.
-void WaitFrame() {
-    if (FAILED(DwmFlush())) {
-        Sleep(16);
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+// Paces the slide by the clock, one frame per display refresh. Not
+// DwmFlush: it waits for DWM's next present, and when nothing changes
+// on screen there may be none for a long time, which froze the worker
+// and with it the whole mod.
+class FrameClock {
+   public:
+    FrameClock() {
+        timer_ = CreateWaitableTimerExW(
+            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS);
+        if (!timer_) {
+            timer_ = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+        }
+        QueryPerformanceFrequency(&frequency_);
+        DWM_TIMING_INFO timing{};
+        timing.cbSize = sizeof(timing);
+        if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing)) &&
+            timing.qpcRefreshPeriod > 0) {
+            periodMs_ = (double)timing.qpcRefreshPeriod * 1000.0 /
+                        (double)frequency_.QuadPart;
+        }
+        periodMs_ = std::clamp(periodMs_, 4.0, 34.0);
     }
-}
+    ~FrameClock() {
+        if (timer_) {
+            CloseHandle(timer_);
+        }
+    }
+    FrameClock(const FrameClock&) = delete;
+    FrameClock& operator=(const FrameClock&) = delete;
+
+    void Wait(double ms) {
+        if (timer_) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(LONGLONG)(ms * 10000.0);
+            if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+                // Bounded, whatever the timer does.
+                WaitForSingleObject(timer_, (DWORD)ms + 50);
+                return;
+            }
+        }
+        Sleep((DWORD)std::max(1.0, ms));
+    }
+    void WaitFrame() { Wait(periodMs_); }
+
+   private:
+    HANDLE timer_ = nullptr;
+    LARGE_INTEGER frequency_{};
+    double periodMs_ = 1000.0 / 60.0;
+};
 
 double EaseInOutCubic(double t) {
     return t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) * (-2 * t + 2) *
@@ -981,10 +1033,11 @@ void SlideWindows(std::vector<SlideMove> moves) {
             thumbnails[i] = nullptr;
         }
     }
+    FrameClock clock;
     SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    WaitFrame();
-    WaitFrame();
+    clock.WaitFrame();
+    clock.WaitFrame();
 
     // The thumbnails now cover the windows: park the real ones off
     // screen, so they don't show through while their thumbnails move.
@@ -992,8 +1045,8 @@ void SlideWindows(std::vector<SlideMove> moves) {
         MoveWindowAsync(moves[i].hwnd,
                         thumbnails[i] ? moves[i].parked : moves[i].to);
     }
-    WaitFrame();
-    WaitFrame();
+    clock.WaitFrame();
+    clock.WaitFrame();
 
     LARGE_INTEGER frequency, start, now;
     QueryPerformanceFrequency(&frequency);
@@ -1018,7 +1071,7 @@ void SlideWindows(std::vector<SlideMove> moves) {
             OffsetRect(&rect, dx, dy);
             SetThumbnailRect(thumbnails[i], rect, bounds);
         }
-        WaitFrame();
+        clock.WaitFrame();
     }
 
     // Put the real windows where the thumbnails ended, give the apps a
@@ -1029,9 +1082,7 @@ void SlideWindows(std::vector<SlideMove> moves) {
             MoveWindowAsync(moves[i].hwnd, moves[i].to);
         }
     }
-    WaitFrame();
-    Sleep(40);
-    WaitFrame();
+    clock.Wait(60);
     for (HTHUMBNAIL thumbnail : thumbnails) {
         if (thumbnail) {
             DwmUnregisterThumbnail(thumbnail);
@@ -1116,20 +1167,31 @@ bool FlyAway(const std::vector<HWND>& windows) {
             g_flyMinimized.push_back(plan.hwnd);
         }
     }
+    ULONGLONG slideStart = GetTickCount64();
     SlideWindows(std::move(moves));
-    Wh_Log(L"Slid %zu windows away, minimized %zu", g_flown.size(),
+    Wh_Log(L"Slid %zu windows away in %llu ms, minimized %zu",
+           g_flown.size(), GetTickCount64() - slideStart,
            g_flyMinimized.size());
     return !g_flown.empty() || !g_flyMinimized.empty();
 }
 
-// A window the user moved meanwhile (dragged back by its sliver) is
-// left where they put it.
-bool IsStillWhereFlown(const FlownWindow& flown) {
-    RECT now;
+// A window the user dragged during the peek stays where they put it
+// (EVENT_SYSTEM_MOVESIZEEND drops it from the list). Any other is
+// brought back, even if its app nudged it a little.
+void OnUserMovedWindow(HWND hwnd) {
+    auto it = std::remove_if(g_flown.begin(), g_flown.end(),
+                             [hwnd](const FlownWindow& flown) {
+                                 return flown.hwnd == hwnd;
+                             });
+    if (it != g_flown.end()) {
+        g_flown.erase(it, g_flown.end());
+        Wh_Log(L"A window was moved by hand; leaving it there");
+    }
+}
+
+bool CanBringBack(const FlownWindow& flown, RECT* now) {
     return IsWindow(flown.hwnd) && !IsIconic(flown.hwnd) &&
-           GetWindowRect(flown.hwnd, &now) &&
-           abs(now.left - flown.target.left) <= 2 &&
-           abs(now.top - flown.target.top) <= 2;
+           GetWindowRect(flown.hwnd, now);
 }
 
 // Slide back every window, or only `only` and its owned popups.
@@ -1143,9 +1205,9 @@ void FlyBack(HWND only) {
             remaining.push_back(flown);
             continue;
         }
-        if (IsStillWhereFlown(flown)) {
-            moves.push_back(
-                {flown.hwnd, flown.target, flown.original, flown.parked});
+        RECT now;
+        if (CanBringBack(flown, &now)) {
+            moves.push_back({flown.hwnd, now, flown.original, flown.parked});
         }
     }
     g_flown.swap(remaining);
@@ -1164,7 +1226,8 @@ void FlyBack(HWND only) {
 // Everything straight back, no animation (unload, Alt+click).
 void PutFlownBackNow(bool restoreMinimized) {
     for (const FlownWindow& flown : g_flown) {
-        if (IsStillWhereFlown(flown)) {
+        RECT now;
+        if (CanBringBack(flown, &now)) {
             MoveWindowAsync(flown.hwnd, flown.original);
         }
     }
@@ -1498,6 +1561,13 @@ void HideOthers(HWND keep) {
         EndPeekState();
     }
     Wh_Log(L"Hid %d other windows", hidden);
+}
+
+void CALLBACK MoveSizeHookProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject,
+                               LONG, DWORD, DWORD) {
+    if (g_peeking && g_peekFlewAway && hwnd && idObject == OBJID_WINDOW) {
+        OnUserMovedWindow(hwnd);
+    }
 }
 
 void CALLBACK ForegroundHookProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG,
@@ -2084,6 +2154,9 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
     g_foregroundHook = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
         ForegroundHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    g_moveSizeHook = SetWinEventHook(
+        EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr,
+        MoveSizeHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
 
     bool running = true;
     while (running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -2173,6 +2246,10 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
     if (g_overlayClassRegistered) {
         UnregisterClassW(kOverlayClassName, GetThisModule());
         g_overlayClassRegistered = false;
+    }
+    if (g_moveSizeHook) {
+        UnhookWinEvent(g_moveSizeHook);
+        g_moveSizeHook = nullptr;
     }
     if (g_foregroundHook) {
         UnhookWinEvent(g_foregroundHook);
