@@ -1272,11 +1272,10 @@ void RoundCorners(WindowImage& image, int radius) {
     }
 }
 
-// Whether the window is drawn see-through: a layered window with
-// per-pixel alpha, a color key or less than full opacity (glows, shadows
-// and overlays), or a click-through one. Its picture can't be trusted to
-// look like it does on screen (the clear parts come out black), so it
-// gets no Genie of its own; it just vanishes, which nobody notices.
+// Whether the window says it's drawn see-through: click-through, or a
+// layered window with a color key or less than full opacity. Many
+// opaque windows (browsers among them) are layered too, so being
+// layered alone says nothing; the picture is checked instead.
 bool IsSeeThrough(HWND hwnd) {
     LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
     if (exStyle & WS_EX_TRANSPARENT) {
@@ -1286,11 +1285,10 @@ bool IsSeeThrough(HWND hwnd) {
         return false;
     }
     COLORREF key;
-    BYTE alpha = 0;
+    BYTE alpha = 255;
     DWORD flags = 0;
-    // Fails for a window drawn with UpdateLayeredWindow (per-pixel alpha).
     if (!GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags)) {
-        return true;
+        return false;  // per-pixel alpha or never set: check the picture
     }
     return (flags & LWA_COLORKEY) || ((flags & LWA_ALPHA) && alpha < 250);
 }
@@ -1365,6 +1363,7 @@ std::shared_ptr<WindowImage> CaptureWindow(HWND hwnd) {
         image->pixels.resize((size_t)image->width * image->height);
         const uint32_t* source = (const uint32_t*)bits;
         size_t lit = 0;
+        size_t clear = 0;
         for (int y = 0; y < image->height; y++) {
             const uint32_t* row =
                 source + (size_t)(y + image->offset.y) * width + image->offset.x;
@@ -1372,13 +1371,21 @@ std::shared_ptr<WindowImage> CaptureWindow(HWND hwnd) {
             for (int x = 0; x < image->width; x++) {
                 uint32_t color = row[x] & 0x00FFFFFF;
                 lit += color != 0;
+                clear += (row[x] >> 24) == 0 && color == 0;
                 out[x] = color | 0xFF000000;  // opaque
             }
         }
         // Some apps print nothing; a black window pouring into the
         // taskbar would look broken, so don't animate those.
-        if (lit < image->pixels.size() / 100) {
-            Wh_Log(L"Genie: picture of %s came out empty", className);
+        // A layered window drawn with per-pixel alpha (a glow, a shadow,
+        // an overlay) has clear parts, which come out as empty pixels and
+        // would show as black. An ordinary window's picture is solid.
+        bool layered = GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED;
+        size_t total = image->pixels.size();
+        if (lit < total / 100 || (layered && clear > total / 10)) {
+            Wh_Log(L"Genie: picture of %s came out empty or clear "
+                   L"(%zu%% clear)",
+                   className, clear * 100 / total);
             image.reset();
         } else {
             Wh_Log(L"Genie: picture of %s (%dx%d)", className, image->width,
