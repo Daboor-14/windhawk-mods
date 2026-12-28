@@ -1258,6 +1258,36 @@ void LayoutGenie(const GenieMove& move, const GenieTarget& target,
     }
 }
 
+struct GenieAnimated {
+    std::vector<HTHUMBNAIL> strips;
+    SIZE source{};
+    GenieTarget target{};
+};
+
+// Fewer, thicker strips: the window then needs fewer updates per frame.
+void ReduceStrips(std::vector<GenieAnimated>& animated, int currentTotal,
+                  int newTotal) {
+    for (GenieAnimated& a : animated) {
+        if (a.strips.empty()) {
+            continue;
+        }
+        int count = std::max(
+            8, (int)((long long)a.strips.size() * newTotal / currentTotal));
+        while ((int)a.strips.size() > count) {
+            DwmUnregisterThumbnail(a.strips.back());
+            a.strips.pop_back();
+        }
+    }
+}
+
+int CountStrips(const std::vector<GenieAnimated>& animated) {
+    int total = 0;
+    for (const GenieAnimated& a : animated) {
+        total += (int)a.strips.size();
+    }
+    return total;
+}
+
 // Pour the windows into the taskbar (in = true) or back out of it.
 void GenieWindows(std::vector<GenieMove> moves, bool in) {
     if (moves.empty()) {
@@ -1300,11 +1330,7 @@ void GenieWindows(std::vector<GenieMove> moves, bool in) {
         }
     }
 
-    struct Animated {
-        std::vector<HTHUMBNAIL> strips;
-        SIZE source{};
-        GenieTarget target{};
-    };
+    using Animated = GenieAnimated;
     std::vector<Animated> animated(moves.size());
     double startP = in ? 0 : 1;
     for (size_t i = 0; i < moves.size(); i++) {
@@ -1327,8 +1353,35 @@ void GenieWindows(std::vector<GenieMove> moves, bool in) {
             a.strips.clear();
             continue;
         }
-        LayoutGenie(moves[i], a.target, a.strips, a.source, bounds, startP);
     }
+
+    // How long one strip update takes here varies a lot between PCs.
+    // Time a full layout, then keep only as many strips as fit in a few
+    // milliseconds, so every frame's updates land in the same refresh.
+    constexpr double kUpdateBudgetMs = 4.0;
+    LARGE_INTEGER frequency, start, now, done;
+    QueryPerformanceFrequency(&frequency);
+    auto layoutAll = [&](double p) {
+        for (size_t i = 0; i < moves.size(); i++) {
+            if (!animated[i].strips.empty()) {
+                LayoutGenie(moves[i], animated[i].target, animated[i].strips,
+                            animated[i].source, bounds, p);
+            }
+        }
+    };
+    QueryPerformanceCounter(&now);
+    layoutAll(startP);
+    QueryPerformanceCounter(&done);
+    int firstTotal = CountStrips(animated);
+    double layoutMs = (double)(done.QuadPart - now.QuadPart) * 1000.0 /
+                      (double)frequency.QuadPart;
+    if (firstTotal > 0 && layoutMs > kUpdateBudgetMs) {
+        int fit = (int)(firstTotal * kUpdateBudgetMs / layoutMs);
+        ReduceStrips(animated, firstTotal, std::max(fit, 1));
+        layoutAll(startP);
+    }
+    Wh_Log(L"Genie: one strip update takes %.3f ms; using %d strips",
+           firstTotal ? layoutMs / firstTotal : 0.0, CountStrips(animated));
 
     FrameClock clock;
     SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
@@ -1345,8 +1398,6 @@ void GenieWindows(std::vector<GenieMove> moves, bool in) {
         clock.WaitFrame();
     }
 
-    LARGE_INTEGER frequency, start, now, done;
-    QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&start);
     int frames = 0;
     double worstUpdateMs = 0;
@@ -1359,18 +1410,22 @@ void GenieWindows(std::vector<GenieMove> moves, bool in) {
             break;
         }
         double p = in ? t : 1 - t;
-        for (size_t i = 0; i < moves.size(); i++) {
-            if (!animated[i].strips.empty()) {
-                LayoutGenie(moves[i], animated[i].target, animated[i].strips,
-                            animated[i].source, bounds, p);
-            }
-        }
+        layoutAll(p);
         QueryPerformanceCounter(&done);
         double updateMs = (double)(done.QuadPart - now.QuadPart) * 1000.0 /
                           (double)frequency.QuadPart;
         worstUpdateMs = std::max(worstUpdateMs, updateMs);
         totalUpdateMs += updateMs;
         frames++;
+        // Still too slow (the PC got busy): thicker strips from the next
+        // frame on.
+        if (updateMs > kUpdateBudgetMs * 1.5) {
+            int total = CountStrips(animated);
+            int fit = (int)(total * kUpdateBudgetMs / updateMs);
+            if (fit < total) {
+                ReduceStrips(animated, total, std::max(fit, 1));
+            }
+        }
         clock.WaitFrame();
     }
     int stripTotal = 0;
