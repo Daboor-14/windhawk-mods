@@ -7,7 +7,7 @@
 // @github          https://github.com/Daboor-14
 // @include         explorer.exe
 // @license         MIT
-// @compilerOptions -lcomctl32 -lshell32 -ldwmapi -ladvapi32
+// @compilerOptions -lcomctl32 -lshell32 -ldwmapi -ladvapi32 -lgdi32 -ld3d11 -ldxgi -ld2d1 -ldcomp
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -158,6 +158,10 @@ Each extra has its own setting and is off by default.
 #include <windowsx.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <d2d1_1.h>
+#include <d3d11.h>
+#include <dcomp.h>
+#include <dxgi1_3.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -166,6 +170,7 @@ Each extra has its own setting and is off by default.
 #include <cwchar>
 #include <initializer_list>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -736,11 +741,16 @@ constexpr int kSliverDip = 56;     // how much of a window stays in view
 constexpr int kParkGapDip = 16;    // parked windows are this far off screen
 constexpr wchar_t kOverlayClassName[] = L"WindhawkPeekDesktopSlideOverlay";
 
+struct WindowImage;
+
 struct FlownWindow {
     HWND hwnd;
     RECT original;  // where it was before the peek
     RECT target;    // at the screen edge
     RECT parked;    // fully off screen, past the target
+    // Genie only: the window's picture from when the peek started,
+    // drawn again when it pours back out.
+    std::shared_ptr<WindowImage> image;
 };
 
 std::vector<FlownWindow> g_flown;
@@ -991,7 +1001,7 @@ class FrameClock {
     // Sleep until just after the screen's next refresh, so all of a
     // frame's updates are made early in the same refresh and are shown
     // together (thumbnail updates can't be batched: if a refresh falls
-    // in the middle of them, half the strips show the old frame, which
+    // in the middle of them, some windows show the old frame, which
     // looks torn). Frames are also evenly spaced, whatever the updates
     // cost.
     void WaitFrame() {
@@ -1140,16 +1150,33 @@ void SlideWindows(std::vector<SlideMove> moves) {
 }
 
 // ------------------------------------------------------------------- genie
-// The macOS Genie effect. A window can't be bent, but its picture can be
-// cut into thin horizontal strips, one DWM thumbnail each: giving every
-// strip its own width and height draws the window narrowing from the
-// bottom and pouring into the taskbar. Meanwhile the real window waits
-// off screen, where it stays while the peek lasts.
+// The macOS Genie effect. When a peek starts, each window's picture is
+// taken once (PrintWindow). The animation then draws that picture itself
+// on the GPU (Direct2D on a DirectComposition overlay) in thin bands a
+// couple of pixels tall, each with its own width: the sides curve
+// smoothly, every frame is shown whole, and frames come at the display's
+// own rate (Present waits for the next refresh). Meanwhile the real
+// window waits off screen, where it stays while the peek lasts.
+
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
+
+struct WindowImage {
+    std::vector<uint32_t> pixels;  // premultiplied BGRA, top-down
+    int width = 0;
+    int height = 0;
+    POINT offset{};  // the visible frame's top-left, from the window rect's
+};
 
 struct GenieMove {
     HWND hwnd;
     RECT window;  // where the window is shown when not in the taskbar
     RECT parked;  // off screen, while hidden
+    // The picture to animate. Null for owned popups and shadow windows:
+    // they vanish and come back with their owner instead of getting a
+    // Genie of their own.
+    std::shared_ptr<WindowImage> image;
 };
 
 // Where a window pours into: a spot on its monitor's taskbar, toward the
@@ -1195,16 +1222,373 @@ double Clamp01(double v) { return std::clamp(v, 0.0, 1.0); }
 double Lerp(double a, double b, double t) { return a + (b - a) * t; }
 double SmoothStep(double t) { return t * t * (3 - 2 * t); }
 
-// Lay out a window's strips at progress p: 0 is the window in place, 1
-// is all of it inside the taskbar.
-void LayoutGenie(const GenieMove& move, const GenieTarget& target,
-                 const std::vector<HTHUMBNAIL>& strips, SIZE source,
-                 const RECT& bounds, double p) {
+bool IsWindows11() {
+    static int cached = -1;
+    if (cached < 0) {
+        using RtlGetVersion_t = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+        auto rtlGetVersion = (RtlGetVersion_t)(void*)GetProcAddress(
+            GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+        RTL_OSVERSIONINFOW version{};
+        version.dwOSVersionInfoSize = sizeof(version);
+        cached = rtlGetVersion && rtlGetVersion(&version) == 0 &&
+                         version.dwBuildNumber >= 22000
+                     ? 1
+                     : 0;
+    }
+    return cached == 1;
+}
+
+// Windows 11 draws windows with rounded corners; the picture has square
+// ones, so cut them the same way (with a soft edge).
+void RoundCorners(WindowImage& image, int radius) {
+    radius = std::min({radius, image.width / 2, image.height / 2});
+    if (radius <= 0) {
+        return;
+    }
+    for (int cy = 0; cy < radius; cy++) {
+        for (int cx = 0; cx < radius; cx++) {
+            double dx = radius - cx - 0.5;
+            double dy = radius - cy - 0.5;
+            double coverage =
+                std::clamp(radius - std::sqrt(dx * dx + dy * dy) + 0.5, 0.0,
+                           1.0);
+            if (coverage >= 1) {
+                continue;
+            }
+            int xs[] = {cx, image.width - 1 - cx};
+            int ys[] = {cy, image.height - 1 - cy};
+            for (int y : ys) {
+                for (int x : xs) {
+                    uint32_t& pixel = image.pixels[(size_t)y * image.width + x];
+                    uint32_t out = 0;
+                    for (int shift = 0; shift < 32; shift += 8) {
+                        uint32_t channel = (pixel >> shift) & 0xFF;
+                        out |= (uint32_t)(channel * coverage + 0.5) << shift;
+                    }
+                    pixel = out;
+                }
+            }
+        }
+    }
+}
+
+// The window's picture as it looks now, cropped to its visible frame.
+// Null if the app doesn't answer or the picture came out empty.
+std::shared_ptr<WindowImage> CaptureWindow(HWND hwnd) {
+    RECT windowRect;
+    if (!GetWindowRect(hwnd, &windowRect)) {
+        return nullptr;
+    }
+    int width = windowRect.right - windowRect.left;
+    int height = windowRect.bottom - windowRect.top;
+    if (width <= 0 || height <= 0 || width > 8192 || height > 8192) {
+        return nullptr;
+    }
+    // PrintWindow waits for the app; skip one that isn't answering.
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeoutW(hwnd, WM_NULL, 0, 0,
+                             SMTO_ABORTIFHUNG | SMTO_BLOCK, 150, &result)) {
+        return nullptr;
+    }
+
+    BITMAPINFO bitmapInfo{};
+    bitmapInfo.bmiHeader.biSize = sizeof(bitmapInfo.bmiHeader);
+    bitmapInfo.bmiHeader.biWidth = width;
+    bitmapInfo.bmiHeader.biHeight = -height;  // top-down
+    bitmapInfo.bmiHeader.biPlanes = 1;
+    bitmapInfo.bmiHeader.biBitCount = 32;
+    bitmapInfo.bmiHeader.biCompression = BI_RGB;
+    HDC memoryDc = CreateCompatibleDC(nullptr);
+    if (!memoryDc) {
+        return nullptr;
+    }
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(memoryDc, &bitmapInfo, DIB_RGB_COLORS,
+                                      &bits, nullptr, 0);
+    if (!bitmap) {
+        DeleteDC(memoryDc);
+        return nullptr;
+    }
+    HGDIOBJ previous = SelectObject(memoryDc, bitmap);
+    bool printed = PrintWindow(hwnd, memoryDc, PW_RENDERFULLCONTENT) != FALSE;
+    GdiFlush();
+
+    std::shared_ptr<WindowImage> image;
+    if (printed) {
+        RECT frame;
+        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                         &frame, sizeof(frame))) ||
+            !IntersectRect(&frame, &frame, &windowRect)) {
+            frame = windowRect;
+        }
+        image = std::make_shared<WindowImage>();
+        image->width = frame.right - frame.left;
+        image->height = frame.bottom - frame.top;
+        image->offset = {frame.left - windowRect.left,
+                         frame.top - windowRect.top};
+        image->pixels.resize((size_t)image->width * image->height);
+        const uint32_t* source = (const uint32_t*)bits;
+        size_t lit = 0;
+        for (int y = 0; y < image->height; y++) {
+            const uint32_t* row =
+                source + (size_t)(y + image->offset.y) * width + image->offset.x;
+            uint32_t* out = &image->pixels[(size_t)y * image->width];
+            for (int x = 0; x < image->width; x++) {
+                uint32_t color = row[x] & 0x00FFFFFF;
+                lit += color != 0;
+                out[x] = color | 0xFF000000;  // opaque
+            }
+        }
+        // Some apps print nothing; a black window pouring into the
+        // taskbar would look broken, so don't animate those.
+        if (lit < image->pixels.size() / 100) {
+            image.reset();
+        } else if (IsWindows11() && !IsZoomed(hwnd)) {
+            UINT dpi = GetDpiForWindow(hwnd);
+            RoundCorners(*image, MulDiv(8, dpi ? dpi : 96, 96));
+        }
+    }
+    SelectObject(memoryDc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(memoryDc);
+    return image;
+}
+
+template <typename T>
+void SafeRelease(T*& pointer) {
+    if (pointer) {
+        pointer->Release();
+        pointer = nullptr;
+    }
+}
+
+// Direct2D drawing into a swap chain shown by DirectComposition on the
+// overlay window. Worker thread only, for the length of one animation.
+class GenieRenderer {
+   public:
+    GenieRenderer() = default;
+    GenieRenderer(const GenieRenderer&) = delete;
+    GenieRenderer& operator=(const GenieRenderer&) = delete;
+    ~GenieRenderer() { Release(); }
+
+    bool Init(HWND overlay, UINT width, UINT height) {
+        D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0,
+                                      D3D_FEATURE_LEVEL_10_1,
+                                      D3D_FEATURE_LEVEL_10_0};
+        HRESULT hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels),
+            D3D11_SDK_VERSION, &d3d_, nullptr, nullptr);
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
+                                   ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                                   &d3d_, nullptr, nullptr);
+        }
+        if (FAILED(hr) ||
+            FAILED(d3d_->QueryInterface(__uuidof(IDXGIDevice1),
+                                        (void**)&dxgi_))) {
+            return Fail(L"device", hr);
+        }
+        // Draw at most one frame ahead, so the animation follows the
+        // clock closely.
+        dxgi_->SetMaximumFrameLatency(1);
+
+        IDXGIAdapter* adapter = nullptr;
+        IDXGIFactory2* factory = nullptr;
+        hr = dxgi_->GetAdapter(&adapter);
+        if (SUCCEEDED(hr)) {
+            hr = adapter->GetParent(__uuidof(IDXGIFactory2), (void**)&factory);
+            adapter->Release();
+        }
+        if (FAILED(hr)) {
+            return Fail(L"factory", hr);
+        }
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        hr = factory->CreateSwapChainForComposition(d3d_, &desc, nullptr,
+                                                    &swapChain_);
+        factory->Release();
+        if (FAILED(hr)) {
+            return Fail(L"swap chain", hr);
+        }
+        IDXGISwapChain2* swapChain2 = nullptr;
+        if (SUCCEEDED(swapChain_->QueryInterface(__uuidof(IDXGISwapChain2),
+                                                 (void**)&swapChain2))) {
+            swapChain2->SetMaximumFrameLatency(1);
+            frameWait_ = swapChain2->GetFrameLatencyWaitableObject();
+            swapChain2->Release();
+        }
+
+        D2D1_FACTORY_OPTIONS options{};
+        hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                               __uuidof(ID2D1Factory1), &options,
+                               (void**)&d2dFactory_);
+        if (SUCCEEDED(hr)) {
+            hr = d2dFactory_->CreateDevice(dxgi_, &d2dDevice_);
+        }
+        if (SUCCEEDED(hr)) {
+            hr = d2dDevice_->CreateDeviceContext(
+                D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &context_);
+        }
+        if (FAILED(hr)) {
+            return Fail(L"Direct2D", hr);
+        }
+        IDXGISurface* surface = nullptr;
+        hr = swapChain_->GetBuffer(0, __uuidof(IDXGISurface),
+                                   (void**)&surface);
+        if (SUCCEEDED(hr)) {
+            D2D1_BITMAP_PROPERTIES1 props{};
+            props.pixelFormat = {DXGI_FORMAT_B8G8R8A8_UNORM,
+                                 D2D1_ALPHA_MODE_PREMULTIPLIED};
+            props.dpiX = 96;
+            props.dpiY = 96;
+            props.bitmapOptions =
+                D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+            hr = context_->CreateBitmapFromDxgiSurface(surface, &props,
+                                                       &target_);
+            surface->Release();
+        }
+        if (FAILED(hr)) {
+            return Fail(L"target", hr);
+        }
+        context_->SetTarget(target_);
+        context_->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+
+        hr = DCompositionCreateDevice(dxgi_, __uuidof(IDCompositionDevice),
+                                      (void**)&composition_);
+        if (SUCCEEDED(hr)) {
+            hr = composition_->CreateTargetForHwnd(overlay, TRUE,
+                                                   &compositionTarget_);
+        }
+        if (SUCCEEDED(hr)) {
+            hr = composition_->CreateVisual(&visual_);
+        }
+        if (SUCCEEDED(hr)) {
+            hr = visual_->SetContent(swapChain_);
+        }
+        if (SUCCEEDED(hr)) {
+            hr = compositionTarget_->SetRoot(visual_);
+        }
+        if (FAILED(hr)) {
+            return Fail(L"composition", hr);
+        }
+        maxBitmapSize_ = context_->GetMaximumBitmapSize();
+        return true;
+    }
+
+    // The caller releases the bitmap.
+    ID2D1Bitmap1* Upload(const WindowImage& image) {
+        if ((UINT32)image.width > maxBitmapSize_ ||
+            (UINT32)image.height > maxBitmapSize_) {
+            return nullptr;
+        }
+        D2D1_BITMAP_PROPERTIES1 props{};
+        props.pixelFormat = {DXGI_FORMAT_B8G8R8A8_UNORM,
+                             D2D1_ALPHA_MODE_PREMULTIPLIED};
+        props.dpiX = 96;
+        props.dpiY = 96;
+        ID2D1Bitmap1* bitmap = nullptr;
+        if (FAILED(context_->CreateBitmap(
+                D2D1_SIZE_U{(UINT32)image.width, (UINT32)image.height},
+                image.pixels.data(), image.width * 4, &props, &bitmap))) {
+            return nullptr;
+        }
+        return bitmap;
+    }
+
+    // Waits until the screen can take another frame, so each one is
+    // drawn for the moment it will actually be shown.
+    void WaitForFrame() {
+        if (frameWait_) {
+            WaitForSingleObjectEx(frameWait_, 100, FALSE);
+        }
+    }
+
+    ID2D1DeviceContext* Begin() {
+        context_->BeginDraw();
+        context_->Clear(D2D1_COLOR_F{0, 0, 0, 0});
+        return context_;
+    }
+
+    // Shows the frame; waits for the next refresh once a frame is
+    // queued, which paces the animation.
+    bool Present() {
+        if (FAILED(context_->EndDraw()) ||
+            FAILED(swapChain_->Present(1, 0))) {
+            return false;
+        }
+        if (!committed_) {
+            composition_->Commit();
+            committed_ = true;
+        }
+        return true;
+    }
+
+    void Release() {
+        if (frameWait_) {
+            CloseHandle(frameWait_);
+            frameWait_ = nullptr;
+        }
+        SafeRelease(visual_);
+        SafeRelease(compositionTarget_);
+        if (composition_) {
+            composition_->Commit();
+        }
+        SafeRelease(composition_);
+        if (context_) {
+            context_->SetTarget(nullptr);
+        }
+        SafeRelease(target_);
+        SafeRelease(context_);
+        SafeRelease(d2dDevice_);
+        SafeRelease(d2dFactory_);
+        SafeRelease(swapChain_);
+        SafeRelease(dxgi_);
+        SafeRelease(d3d_);
+    }
+
+   private:
+    bool Fail(const wchar_t* what, HRESULT hr) {
+        Wh_Log(L"Genie: can't set up %s (0x%08X)", what, (unsigned)hr);
+        Release();
+        return false;
+    }
+
+    ID3D11Device* d3d_ = nullptr;
+    IDXGIDevice1* dxgi_ = nullptr;
+    IDXGISwapChain1* swapChain_ = nullptr;
+    ID2D1Factory1* d2dFactory_ = nullptr;
+    ID2D1Device* d2dDevice_ = nullptr;
+    ID2D1DeviceContext* context_ = nullptr;
+    ID2D1Bitmap1* target_ = nullptr;
+    IDCompositionDevice* composition_ = nullptr;
+    IDCompositionTarget* compositionTarget_ = nullptr;
+    IDCompositionVisual* visual_ = nullptr;
+    HANDLE frameWait_ = nullptr;
+    UINT32 maxBitmapSize_ = 0;
+    bool committed_ = false;
+};
+
+// Draw one window at progress p: 0 is the window in place, 1 is all of
+// it inside the taskbar.
+void DrawGenie(ID2D1DeviceContext* context, ID2D1Bitmap1* bitmap,
+               const WindowImage& image, const RECT& frame,
+               const GenieTarget& target, const RECT& bounds, double p) {
     // Work in "down" coordinates (toward the taskbar is +y), so a taskbar
     // at the top is the same math flipped.
     double sign = target.up ? -1 : 1;
-    double top = target.up ? -move.window.bottom : move.window.top;
-    double bottom = target.up ? -move.window.top : move.window.bottom;
+    double top = target.up ? -frame.bottom : frame.top;
+    double bottom = target.up ? -frame.top : frame.bottom;
     double edge = std::max(sign * target.edge, bottom);
 
     // First the bottom stretches down to the taskbar while the sides
@@ -1214,78 +1598,44 @@ void LayoutGenie(const GenieMove& move, const GenieTarget& target,
     double yBottom = Lerp(bottom, edge, bend);
     double yTop = Lerp(top, edge, pour);
     double span = std::max(1.0, edge - top);
-
-    int n = (int)strips.size();
-    for (int i = 0; i < n; i++) {
-        double y0 = Lerp(yTop, yBottom, (double)i / n);
-        double y1 = Lerp(yTop, yBottom, (double)(i + 1) / n);
-        double pinch = bend * SmoothStep(Clamp01(((y0 + y1) / 2 - top) / span));
-        double left = Lerp(move.window.left, target.iconLeft, pinch);
-        double right = Lerp(move.window.right, target.iconRight, pinch);
-
-        RECT dest;
-        dest.left = (LONG)std::lround(left);
-        dest.right = (LONG)std::lround(right);
-        // Strip edges come from the same rounding, so strips never gap.
-        LONG a = (LONG)std::lround(y0 * sign);
-        LONG b = (LONG)std::lround(y1 * sign);
-        dest.top = std::min(a, b);
-        dest.bottom = std::max(a, b);
-        bool visible = dest.bottom > dest.top && dest.right > dest.left;
-        if (visible && i < n - 1) {
-            // Overlap the next strip by a pixel, so no seam shows
-            // between them when they're scaled.
-            dest.bottom++;
-        }
-        OffsetRect(&dest, -bounds.left, -bounds.top);
-
-        // Strip i counted from the taskbar side's far end of the window.
-        int s0 = MulDiv(i, source.cy, n);
-        int s1 = MulDiv(i + 1, source.cy, n);
-        RECT src = target.up ? RECT{0, source.cy - s1, source.cx, source.cy - s0}
-                             : RECT{0, s0, source.cx, s1};
-
-        DWM_THUMBNAIL_PROPERTIES props{};
-        props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE |
-                        DWM_TNP_VISIBLE | DWM_TNP_OPACITY |
-                        DWM_TNP_SOURCECLIENTAREAONLY;
-        props.rcDestination = dest;
-        props.rcSource = src;
-        props.fVisible = visible && src.bottom > src.top;
-        props.opacity = 255;
-        props.fSourceClientAreaOnly = FALSE;
-        DwmUpdateThumbnailProperties(strips[i], &props);
+    double height = yBottom - yTop;
+    if (height < 0.5) {
+        return;
     }
-}
 
-struct GenieAnimated {
-    std::vector<HTHUMBNAIL> strips;
-    SIZE source{};
-    GenieTarget target{};
-};
-
-// Fewer, thicker strips: the window then needs fewer updates per frame.
-void ReduceStrips(std::vector<GenieAnimated>& animated, int currentTotal,
-                  int newTotal) {
-    for (GenieAnimated& a : animated) {
-        if (a.strips.empty()) {
+    // Bands about two pixels tall on screen, at most one per row of the
+    // picture. Their top and bottom edges sit on whole pixels, so bands
+    // meet exactly with no seams; the sides stay smooth (anti-aliased).
+    int bands = std::clamp((int)std::ceil(height / 2), 1, image.height);
+    double previousEdge = std::round(yTop);
+    for (int i = 0; i < bands; i++) {
+        double y1 = std::round(yTop + height * (i + 1) / bands);
+        double y0 = previousEdge;
+        if (y1 <= y0) {
             continue;
         }
-        int count = std::max(
-            8, (int)((long long)a.strips.size() * newTotal / currentTotal));
-        while ((int)a.strips.size() > count) {
-            DwmUnregisterThumbnail(a.strips.back());
-            a.strips.pop_back();
-        }
-    }
-}
+        previousEdge = y1;
+        double middle = (y0 + y1) / 2;
+        double pinch = bend * SmoothStep(Clamp01((middle - top) / span));
+        double left = Lerp(frame.left, target.iconLeft, pinch);
+        double right = Lerp(frame.right, target.iconRight, pinch);
 
-int CountStrips(const std::vector<GenieAnimated>& animated) {
-    int total = 0;
-    for (const GenieAnimated& a : animated) {
-        total += (int)a.strips.size();
+        double s0 = (double)image.height * i / bands;
+        double s1 = (double)image.height * (i + 1) / bands;
+        D2D1_RECT_F source =
+            target.up ? D2D1_RECT_F{0, (float)(image.height - s1),
+                                    (float)image.width,
+                                    (float)(image.height - s0)}
+                      : D2D1_RECT_F{0, (float)s0, (float)image.width,
+                                    (float)s1};
+        float screenA = (float)(y0 * sign - bounds.top);
+        float screenB = (float)(y1 * sign - bounds.top);
+        D2D1_RECT_F dest{(float)(left - bounds.left), std::min(screenA, screenB),
+                         (float)(right - bounds.left),
+                         std::max(screenA, screenB)};
+        context->DrawBitmap(bitmap, &dest, 1.0f,
+                            D2D1_INTERPOLATION_MODE_LINEAR, &source, nullptr);
     }
-    return total;
 }
 
 // Pour the windows into the taskbar (in = true) or back out of it.
@@ -1293,16 +1643,32 @@ void GenieWindows(std::vector<GenieMove> moves, bool in) {
     if (moves.empty()) {
         return;
     }
-    int durationMs = g_settings.animationMs.load();
-    RECT bounds{};
-    HWND overlay = durationMs > 0 ? CreateOverlay(&bounds) : nullptr;
-    if (!overlay) {
+    auto moveAll = [&moves](bool toParked) {
         for (const GenieMove& move : moves) {
-            MoveWindowAsync(move.hwnd, in ? move.parked : move.window);
+            MoveWindowAsync(move.hwnd, toParked ? move.parked : move.window);
         }
+    };
+    int durationMs = g_settings.animationMs.load();
+    bool anyImage = std::any_of(moves.begin(), moves.end(),
+                                [](const GenieMove& move) {
+                                    return move.image != nullptr;
+                                });
+    RECT bounds{};
+    HWND overlay =
+        durationMs > 0 && anyImage ? CreateOverlay(&bounds) : nullptr;
+    if (!overlay) {
+        moveAll(in);
+        return;
+    }
+    GenieRenderer renderer;
+    if (!renderer.Init(overlay, bounds.right - bounds.left,
+                       bounds.bottom - bounds.top)) {
+        DestroyWindow(overlay);
+        moveAll(in);
         return;
     }
 
+    // Bottom-most first, so windows in front are drawn last.
     std::vector<HWND> zOrder;
     EnumWindows(ZOrderEnumProc, (LPARAM)&zOrder);
     auto depth = [&zOrder](HWND hwnd) {
@@ -1313,149 +1679,106 @@ void GenieWindows(std::vector<GenieMove> moves, bool in) {
                   return depth(a.hwnd) > depth(b.hwnd);
               });
 
-    // Thin strips (about 6 px each) keep the curved sides smooth. A
-    // budget shared by all windows keeps many windows from flooding DWM
-    // with updates.
-    constexpr int kStripBudget = 320;
-    std::vector<int> stripCounts(moves.size());
-    int totalStrips = 0;
-    for (size_t i = 0; i < moves.size(); i++) {
-        int height = moves[i].window.bottom - moves[i].window.top;
-        stripCounts[i] = std::clamp(height / 6, 24, 160);
-        totalStrips += stripCounts[i];
-    }
-    if (totalStrips > kStripBudget) {
-        for (int& count : stripCounts) {
-            count = std::max(16, count * kStripBudget / totalStrips);
-        }
-    }
-
-    using Animated = GenieAnimated;
-    std::vector<Animated> animated(moves.size());
-    double startP = in ? 0 : 1;
-    for (size_t i = 0; i < moves.size(); i++) {
-        Animated& a = animated[i];
-        a.target = GetGenieTarget(moves[i].hwnd, moves[i].window);
-        int perWindow = stripCounts[i];
-        for (int k = 0; k < perWindow; k++) {
-            HTHUMBNAIL strip = nullptr;
-            if (FAILED(DwmRegisterThumbnail(overlay, moves[i].hwnd, &strip))) {
-                break;
-            }
-            a.strips.push_back(strip);
-        }
-        if (a.strips.size() != (size_t)perWindow ||
-            FAILED(DwmQueryThumbnailSourceSize(a.strips[0], &a.source)) ||
-            a.source.cx <= 0 || a.source.cy <= 0) {
-            for (HTHUMBNAIL strip : a.strips) {
-                DwmUnregisterThumbnail(strip);
-            }
-            a.strips.clear();
+    struct Item {
+        const WindowImage* image;
+        ID2D1Bitmap1* bitmap;
+        RECT frame;
+        GenieTarget target;
+    };
+    std::vector<Item> items;
+    for (const GenieMove& move : moves) {
+        if (!move.image) {
             continue;
         }
-    }
-
-    // How long one strip update takes here varies a lot between PCs.
-    // Time a full layout, then keep only as many strips as fit in a few
-    // milliseconds, so every frame's updates land in the same refresh.
-    constexpr double kUpdateBudgetMs = 4.0;
-    LARGE_INTEGER frequency, start, now, done;
-    QueryPerformanceFrequency(&frequency);
-    auto layoutAll = [&](double p) {
-        for (size_t i = 0; i < moves.size(); i++) {
-            if (!animated[i].strips.empty()) {
-                LayoutGenie(moves[i], animated[i].target, animated[i].strips,
-                            animated[i].source, bounds, p);
-            }
+        ID2D1Bitmap1* bitmap = renderer.Upload(*move.image);
+        if (!bitmap) {
+            continue;
         }
-    };
-    QueryPerformanceCounter(&now);
-    layoutAll(startP);
-    QueryPerformanceCounter(&done);
-    int firstTotal = CountStrips(animated);
-    double layoutMs = (double)(done.QuadPart - now.QuadPart) * 1000.0 /
-                      (double)frequency.QuadPart;
-    if (firstTotal > 0 && layoutMs > kUpdateBudgetMs) {
-        int fit = (int)(firstTotal * kUpdateBudgetMs / layoutMs);
-        ReduceStrips(animated, firstTotal, std::max(fit, 1));
-        layoutAll(startP);
+        RECT frame;
+        frame.left = move.window.left + move.image->offset.x;
+        frame.top = move.window.top + move.image->offset.y;
+        frame.right = frame.left + move.image->width;
+        frame.bottom = frame.top + move.image->height;
+        items.push_back({move.image.get(), bitmap, frame,
+                         GetGenieTarget(move.hwnd, move.window)});
     }
-    Wh_Log(L"Genie: one strip update takes %.3f ms; using %d strips",
-           firstTotal ? layoutMs / firstTotal : 0.0, CountStrips(animated));
 
-    FrameClock clock;
+    bool ok = true;
+    auto drawFrame = [&](double p, bool waited = false) {
+        if (!ok) {
+            return;
+        }
+        if (!waited) {
+            renderer.WaitForFrame();
+        }
+        ID2D1DeviceContext* context = renderer.Begin();
+        for (const Item& item : items) {
+            DrawGenie(context, item.bitmap, *item.image, item.frame,
+                      item.target, bounds, p);
+        }
+        ok = renderer.Present();
+    };
+
+    double startP = in ? 0 : 1;
+    drawFrame(startP);
     SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    clock.WaitFrame();
-    clock.WaitFrame();
-
+    // A couple of refreshes, so the pictures are on screen before the
+    // real windows move away from under them.
+    drawFrame(startP);
+    drawFrame(startP);
     if (in) {
-        // The strips now cover the windows exactly: park the real ones.
-        for (const GenieMove& move : moves) {
-            MoveWindowAsync(move.hwnd, move.parked);
-        }
-        clock.WaitFrame();
-        clock.WaitFrame();
+        moveAll(true);
+        drawFrame(0);
+        drawFrame(0);
     }
 
+    LARGE_INTEGER frequency, start, now;
+    QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&start);
     int frames = 0;
-    double worstUpdateMs = 0;
-    double totalUpdateMs = 0;
-    for (;;) {
+    // Each frame shows where the animation will be one refresh from
+    // now, when that frame reaches the screen.
+    DWM_TIMING_INFO timing{};
+    timing.cbSize = sizeof(timing);
+    double refreshMs = 1000.0 / 60;
+    if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing)) &&
+        timing.qpcRefreshPeriod) {
+        refreshMs = (double)timing.qpcRefreshPeriod * 1000.0 /
+                    (double)frequency.QuadPart;
+    }
+    while (ok) {
+        renderer.WaitForFrame();
         QueryPerformanceCounter(&now);
-        double t = (double)(now.QuadPart - start.QuadPart) * 1000.0 /
-                   (double)frequency.QuadPart / durationMs;
+        double t = ((double)(now.QuadPart - start.QuadPart) * 1000.0 /
+                        (double)frequency.QuadPart +
+                    refreshMs) /
+                   durationMs;
         if (t >= 1) {
             break;
         }
-        double p = in ? t : 1 - t;
-        layoutAll(p);
-        QueryPerformanceCounter(&done);
-        double updateMs = (double)(done.QuadPart - now.QuadPart) * 1000.0 /
-                          (double)frequency.QuadPart;
-        worstUpdateMs = std::max(worstUpdateMs, updateMs);
-        totalUpdateMs += updateMs;
+        drawFrame(in ? t : 1 - t, true);
         frames++;
-        // Still too slow (the PC got busy): thicker strips from the next
-        // frame on.
-        if (updateMs > kUpdateBudgetMs * 1.5) {
-            int total = CountStrips(animated);
-            int fit = (int)(total * kUpdateBudgetMs / updateMs);
-            if (fit < total) {
-                ReduceStrips(animated, total, std::max(fit, 1));
-            }
-        }
-        clock.WaitFrame();
     }
-    int stripTotal = 0;
-    for (const Animated& a : animated) {
-        stripTotal += (int)a.strips.size();
-    }
-    Wh_Log(L"Genie: %d frames, %d strips, update avg %.1f ms, worst %.1f ms",
-           frames, stripTotal, frames ? totalUpdateMs / frames : 0.0,
-           worstUpdateMs);
+    drawFrame(in ? 1 : 0);
 
-    for (size_t i = 0; i < moves.size(); i++) {
-        if (!animated[i].strips.empty()) {
-            LayoutGenie(moves[i], animated[i].target, animated[i].strips,
-                        animated[i].source, bounds, in ? 1 : 0);
-        }
-    }
     if (!in) {
-        // Back where the strips ended, then the strips go.
-        for (const GenieMove& move : moves) {
-            MoveWindowAsync(move.hwnd, move.window);
+        // Back where the pictures ended; keep showing them for a few
+        // refreshes while the apps get there.
+        moveAll(false);
+        for (int i = 0; i < 4; i++) {
+            drawFrame(0);
         }
-        clock.Wait(60);
-    } else {
-        clock.WaitFrame();
+    } else if (!ok) {
+        moveAll(true);
     }
-    for (const Animated& a : animated) {
-        for (HTHUMBNAIL strip : a.strips) {
-            DwmUnregisterThumbnail(strip);
-        }
+    Wh_Log(L"Genie: %d frames in %d ms, %zu windows drawn%s", frames,
+           durationMs, items.size(), ok ? L"" : L" (drawing failed)");
+
+    for (Item& item : items) {
+        SafeRelease(item.bitmap);
     }
+    renderer.Release();
     DestroyWindow(overlay);
 }
 
@@ -1589,14 +1912,26 @@ bool FlyAway(const std::vector<HWND>& windows, bool genie) {
 
     std::vector<SlideMove> moves;
     std::vector<GenieMove> genieMoves;
+    // Taking a picture waits for the app to draw; the front few windows
+    // are the ones anyone sees, so stop after those.
+    constexpr int kMaxGeniePictures = 8;
+    int pictures = 0;
+    ULONGLONG captureStart = GetTickCount64();
     for (const Plan& plan : plans) {
         if (plan.fly) {
+            std::shared_ptr<WindowImage> image;
+            if (genie && pictures < kMaxGeniePictures &&
+                GetAncestor(plan.hwnd, GA_ROOTOWNER) == plan.hwnd) {
+                image = CaptureWindow(plan.hwnd);
+                pictures += image != nullptr;
+            }
             // With the Genie the window ends up parked, out of sight.
             g_flown.push_back({plan.hwnd, plan.rect,
                                genie ? plan.parked : plan.target,
-                               plan.parked});
+                               plan.parked, image});
             if (genie) {
-                genieMoves.push_back({plan.hwnd, plan.rect, plan.parked});
+                genieMoves.push_back(
+                    {plan.hwnd, plan.rect, plan.parked, image});
             } else {
                 moves.push_back(
                     {plan.hwnd, plan.rect, plan.target, plan.parked});
@@ -1611,6 +1946,8 @@ bool FlyAway(const std::vector<HWND>& windows, bool genie) {
     SaveParkedWindows();
     ULONGLONG slideStart = GetTickCount64();
     if (genie) {
+        Wh_Log(L"Genie: %d pictures taken in %llu ms", pictures,
+               slideStart - captureStart);
         GenieWindows(std::move(genieMoves), true);
     } else {
         SlideWindows(std::move(moves));
@@ -1656,7 +1993,8 @@ void FlyBack(HWND only) {
         RECT now;
         if (CanBringBack(flown, &now)) {
             if (g_peekGenie) {
-                genieMoves.push_back({flown.hwnd, flown.original, now});
+                genieMoves.push_back(
+                    {flown.hwnd, flown.original, now, flown.image});
             } else {
                 moves.push_back(
                     {flown.hwnd, now, flown.original, flown.parked});
