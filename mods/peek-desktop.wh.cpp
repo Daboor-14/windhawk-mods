@@ -67,6 +67,11 @@ Each extra has its own setting and is off by default.
 - Ctrl/Shift/Alt+click on the desktop is left alone, so selection
   gestures keep working. Ctrl+scroll still resizes desktop icons.
 - Works whether desktop icons are shown or hidden.
+- A click that closes Start, Search, the notification center or another
+  shell flyout doesn't peek, and neither does a click that ends renaming
+  a desktop icon.
+- Clicking the wallpaper when there's nothing to hide (for example right
+  after Win+D) does nothing, instead of bringing hidden windows back.
 - Hold to peek can't fade windows of apps running as administrator,
   windows that draw their own transparency, and some Store apps.
 */
@@ -194,6 +199,12 @@ constexpr ULONGLONG kPostPeekGraceMs = 300;
 constexpr UINT kReraiseDelayMs = 350;
 constexpr UINT kHoldPollMs = 30;
 constexpr ULONGLONG kWheelSwitchIntervalMs = 500;
+// A desktop click this soon after a shell flyout lost the foreground is
+// the click that closed it.
+constexpr ULONGLONG kFlyoutDismissMs = 500;
+// How long Explorer gets to carry out a Show Desktop toggle before the
+// mod checks that it did what was expected.
+constexpr UINT kVerifyDelayMs = 700;
 
 // What the desktop thread knows about a click, handed to the worker.
 struct ClickInfo {
@@ -221,6 +232,16 @@ HWND g_refocusTarget = nullptr;
 HWND g_reraiseTarget = nullptr;
 bool g_reraiseActivate = false;
 UINT_PTR g_reraiseTimerId = 0;
+// When a shell flyout (Start, Search, ...) last lost the foreground.
+ULONGLONG g_flyoutClosedAt = 0;
+// Explorer keeps its own Show Desktop state, which can drift from what
+// is on screen (Win+D, the Show Desktop button, an app restoring
+// itself). After each toggle the mod checks the windows and fixes up
+// what the toggle didn't do.
+enum class VerifyKind { kNone, kAfterStart, kAfterRestore };
+VerifyKind g_verifyKind = VerifyKind::kNone;
+std::vector<HWND> g_verifyWindows;
+UINT_PTR g_verifyTimerId = 0;
 
 HANDLE g_workerThread = nullptr;
 HANDLE g_workerReady = nullptr;
@@ -348,10 +369,15 @@ bool IsShellHostProcess(HWND hwnd) {
     }
     const wchar_t* base = wcsrchr(path, L'\\');
     base = base ? base + 1 : path;
-    return _wcsicmp(base, L"StartMenuExperienceHost.exe") == 0 ||
-           _wcsicmp(base, L"SearchHost.exe") == 0 ||
-           _wcsicmp(base, L"SearchUI.exe") == 0 ||
-           _wcsicmp(base, L"ShellExperienceHost.exe") == 0;
+    for (const wchar_t* name :
+         {L"StartMenuExperienceHost.exe", L"SearchHost.exe",
+          L"SearchApp.exe", L"SearchUI.exe", L"ShellExperienceHost.exe",
+          L"ShellHost.exe", L"Widgets.exe", L"WidgetBoard.exe"}) {
+        if (_wcsicmp(base, name) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool IsShellWindow(HWND hwnd) {
@@ -374,6 +400,31 @@ bool IsShellWindow(HWND hwnd) {
                     L"TopLevelWindowForOverflowXamlIsland") == 0 ||
            _wcsicmp(cls.c_str(), L"XamlExplorerHostIslandWindow") == 0 ||
            _wcsicmp(cls.c_str(), L"MultitaskingViewFrame") == 0;
+}
+
+// Start, Search, the notification center, quick settings, the tray
+// overflow, menus and other shell popups. Clicking the wallpaper while
+// one is open is how people close it, so that click mustn't peek.
+bool IsShellFlyout(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) {
+        return false;
+    }
+    std::wstring cls = GetClassNameStr(hwnd);
+    for (const wchar_t* name :
+         {L"Windows.UI.Core.CoreWindow", L"XamlExplorerHostIslandWindow",
+          L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow",
+          L"Xaml_WindowedPopupClass", L"#32768"}) {
+        if (_wcsicmp(cls.c_str(), name) == 0) {
+            return true;
+        }
+    }
+    if (_wcsicmp(cls.c_str(), L"Progman") == 0 ||
+        _wcsicmp(cls.c_str(), L"WorkerW") == 0 ||
+        _wcsicmp(cls.c_str(), L"Shell_TrayWnd") == 0 ||
+        _wcsicmp(cls.c_str(), L"Shell_SecondaryTrayWnd") == 0) {
+        return false;
+    }
+    return IsShellHostProcess(hwnd);
 }
 
 // Alt+Tab and Task View hand the foreground to the picked app while
@@ -480,12 +531,16 @@ bool ToggleDesktop() {
 // foreground.
 bool IsFullscreenAtDown(HWND foreground,
                         QUERY_USER_NOTIFICATION_STATE quns) {
-    if (quns == QUNS_RUNNING_D3D_FULL_SCREEN ||
-        quns == QUNS_PRESENTATION_MODE || quns == QUNS_BUSY) {
-        return true;
-    }
+    // With the desktop or the taskbar in front, no full-screen app is
+    // in front. QUNS_BUSY is left out: it is broader than "a
+    // full-screen app is in front", and the window check below already
+    // covers borderless full-screen.
     if (!foreground || !IsWindow(foreground) || IsShellWindow(foreground)) {
         return false;
+    }
+    if (quns == QUNS_RUNNING_D3D_FULL_SCREEN ||
+        quns == QUNS_PRESENTATION_MODE) {
+        return true;
     }
     // An ordinary maximized window with a title bar isn't full-screen,
     // even when it covers the whole monitor because the taskbar is set
@@ -512,7 +567,23 @@ bool IsFullscreenAtDown(HWND foreground,
            rect.bottom >= info.rcMonitor.bottom - 2;
 }
 
-bool ShouldPauseFor(const ClickInfo& info) {
+// Whether the click on the wallpaper was the one that closed Start,
+// Search or another shell flyout. Worker thread only.
+bool ClickClosedFlyout(const ClickInfo& info) {
+    if (IsShellFlyout(info.foregroundAtDown) ||
+        GetTickCount64() - g_flyoutClosedAt < kFlyoutDismissMs) {
+        Wh_Log(L"The click closed a shell flyout; ignoring it");
+        return true;
+    }
+    return false;
+}
+
+// Whether a click (or hold) on the wallpaper should not start a peek.
+// Worker thread only.
+bool ShouldNotStartPeek(const ClickInfo& info) {
+    if (ClickClosedFlyout(info)) {
+        return true;
+    }
     return g_settings.pauseWhileFullscreen &&
            IsFullscreenAtDown(info.foregroundAtDown, info.quns);
 }
@@ -625,6 +696,82 @@ void OnReraiseTimer() {
     }
 }
 
+void CancelVerify() {
+    if (g_verifyTimerId) {
+        KillTimer(nullptr, g_verifyTimerId);
+        g_verifyTimerId = 0;
+    }
+    g_verifyKind = VerifyKind::kNone;
+    g_verifyWindows.clear();
+}
+
+void ScheduleVerify(VerifyKind kind, const std::vector<HWND>& windows) {
+    CancelVerify();
+    g_verifyKind = kind;
+    g_verifyWindows = windows;
+    g_verifyTimerId = SetTimer(nullptr, 0, kVerifyDelayMs, nullptr);
+}
+
+bool IsHiddenNow(HWND hwnd) {
+    return IsIconic(hwnd) || !IsWindowVisible(hwnd) || IsCloaked(hwnd);
+}
+
+void OnVerifyTimer() {
+    VerifyKind kind = g_verifyKind;
+    std::vector<HWND> windows;
+    windows.swap(g_verifyWindows);
+    CancelVerify();
+
+    if (kind == VerifyKind::kAfterStart) {
+        // The same peek must still be on. If Explorer hid none of the
+        // windows, its Show Desktop state was out of step (it "undid"
+        // instead of showing the desktop): hide them directly, and
+        // bring them back directly too when the peek ends.
+        if (!g_peeking || g_peekMinimizedItself) {
+            return;
+        }
+        int alive = 0;
+        for (HWND hwnd : windows) {
+            if (IsWindow(hwnd)) {
+                alive++;
+                if (IsHiddenNow(hwnd)) {
+                    return;
+                }
+            }
+        }
+        if (!alive) {
+            return;
+        }
+        for (HWND hwnd : windows) {
+            if (IsWindow(hwnd)) {
+                ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
+            }
+        }
+        g_peekMinimizedItself = true;
+        Wh_Log(L"Show Desktop didn't hide the windows; hid %d directly",
+               alive);
+    } else if (kind == VerifyKind::kAfterRestore) {
+        // A new peek may have started since; leave its windows alone.
+        if (g_peeking) {
+            return;
+        }
+        // Anything the toggle didn't bring back is restored directly,
+        // bottom-most first, so no window is ever left minimized.
+        int restored = 0;
+        for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+            HWND hwnd = *it;
+            if (IsWindow(hwnd) && IsIconic(hwnd)) {
+                ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                restored++;
+            }
+        }
+        if (restored) {
+            Wh_Log(L"Show Desktop didn't restore %d windows; restored them",
+                   restored);
+        }
+    }
+}
+
 void EndPeekState() {
     g_trackedWindows.clear();
     g_peeking = false;
@@ -635,6 +782,7 @@ void EndPeekState() {
 
 void StartPeek(const ClickInfo& info) {
     CancelReraise();
+    CancelVerify();
     HMONITOR monitor = nullptr;
     if (g_settings.peekScope == kScopeClickedMonitor) {
         monitor = MonitorFromPoint(info.screenPoint, MONITOR_DEFAULTTONEAREST);
@@ -658,6 +806,12 @@ void StartPeek(const ClickInfo& info) {
                 ? info.foregroundAtDown
                 : nullptr;
     } else {
+        // Nothing on screen to hide (e.g. right after Win+D): toggling
+        // now would make Explorer bring its hidden windows back.
+        if (g_trackedWindows.empty()) {
+            Wh_Log(L"Nothing to hide");
+            return;
+        }
         if (!ToggleDesktop()) {
             Wh_Log(L"Failed to toggle desktop");
             g_trackedWindows.clear();
@@ -665,6 +819,7 @@ void StartPeek(const ClickInfo& info) {
         }
         g_peekMinimizedItself = false;
         g_refocusTarget = nullptr;
+        ScheduleVerify(VerifyKind::kAfterStart, g_trackedWindows);
     }
     g_peeking = true;
     g_ignoreRestoreUntil = GetTickCount64() + kPostPeekGraceMs;
@@ -681,8 +836,25 @@ void RestoreViaClick() {
             ScheduleReraise(refocus, true);
         }
     } else {
-        // Toggling Show Desktop again brings everything back natively.
-        ToggleDesktop();
+        bool anyHidden = false;
+        for (HWND hwnd : g_trackedWindows) {
+            if (IsWindow(hwnd) && IsIconic(hwnd)) {
+                anyHidden = true;
+                break;
+            }
+        }
+        if (anyHidden) {
+            // Toggling Show Desktop again brings everything back
+            // natively; the check then restores anything it missed.
+            CancelVerify();
+            ToggleDesktop();
+            ScheduleVerify(VerifyKind::kAfterRestore, g_trackedWindows);
+        } else {
+            // They're already back (Win+D, the Show Desktop button, or
+            // restored one by one). Toggling now would hide them again.
+            CancelVerify();
+            Wh_Log(L"Windows already restored; not toggling");
+        }
     }
     EndPeekState();
     Wh_Log(L"Restored via click");
@@ -692,6 +864,7 @@ void RestoreViaClick() {
 // itself) already restored that app; bring the rest back behind it if
 // the setting says so.
 void RestoreViaAppSwitch(HWND trigger) {
+    CancelVerify();
     if (g_settings.restoreAllOnAppSwitch) {
         RestoreTrackedWindows(trigger);
         // The restores are posted to each app's own thread, so a
@@ -705,12 +878,13 @@ void RestoreViaAppSwitch(HWND trigger) {
 
 void OnDesktopClick(const ClickInfo& info) {
     if (!g_peeking) {
-        if (ShouldPauseFor(info)) {
+        if (ShouldNotStartPeek(info)) {
             return;
         }
         StartPeek(info);
     } else {
-        if (GetTickCount64() < g_ignoreRestoreUntil) {
+        if (GetTickCount64() < g_ignoreRestoreUntil ||
+            ClickClosedFlyout(info)) {
             return;
         }
         RestoreViaClick();
@@ -736,6 +910,7 @@ void HideOthers(HWND keep) {
         // The others are meant to stay hidden now; forget the peek
         // instead of restoring them.
         CancelReraise();
+        CancelVerify();
         EndPeekState();
     }
     Wh_Log(L"Hid %d other windows", hidden);
@@ -745,6 +920,9 @@ void CALLBACK ForegroundHookProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG,
                                  LONG, DWORD, DWORD) {
     HWND previous = g_lastForeground;
     g_lastForeground = hwnd;
+    if (previous && previous != hwnd && IsShellFlyout(previous)) {
+        g_flyoutClosedAt = GetTickCount64();
+    }
     if (!hwnd) {
         return;
     }
@@ -910,7 +1088,7 @@ void OnHoldTimer() {
     POINT cursor;
     if (!IsPrimaryButtonPhysicallyDown() || !GetCursorPos(&cursor) ||
         BeyondDragThreshold(cursor, g_hold.info.screenPoint) || g_peeking ||
-        ShouldPauseFor(g_hold.info)) {
+        ShouldNotStartPeek(g_hold.info)) {
         return;
     }
     HMONITOR monitor = nullptr;
@@ -947,6 +1125,13 @@ bool IsOnIcon(HWND hwnd, POINT clientPoint) {
     hitTest.iGroup = -1;
     // Same thread as the list view: a direct, fast call.
     return SendMessageW(hwnd, LVM_HITTEST, 0, (LPARAM)&hitTest) != -1;
+}
+
+// Clicking away from an icon's name box ends the rename; that click
+// isn't meant to peek.
+bool IsRenamingIcon(HWND hwnd) {
+    return ClassIs(hwnd, L"SysListView32") &&
+           SendMessageW(hwnd, LVM_GETEDITCONTROL, 0, 0) != 0;
 }
 
 // Fill in the click's point and what was in front when it happened.
@@ -1045,7 +1230,8 @@ LRESULT OnPrimaryButtonDown(HWND hwnd, UINT msg, WPARAM wParam,
     g_pendingDown.active = false;
     POINT clientPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
     // Modifier+click is a selection gesture; leave it alone.
-    if (IsModifierHeld() || IsOnIcon(hwnd, clientPoint)) {
+    if (IsModifierHeld() || IsOnIcon(hwnd, clientPoint) ||
+        IsRenamingIcon(hwnd)) {
         return DefSubclassProc(hwnd, msg, wParam, lParam);
     }
 
@@ -1359,6 +1545,10 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
                         OnHoldTimer();
                         continue;
                     }
+                    if (msg.wParam == g_verifyTimerId) {
+                        OnVerifyTimer();
+                        continue;
+                    }
                 }
                 break;
         }
@@ -1376,10 +1566,18 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
 
     EndHold();
     CancelReraise();
+    CancelVerify();
     if (g_peeking) {
         RestoreViaClick();
         CancelReraise();
+        if (g_verifyKind == VerifyKind::kAfterRestore) {
+            // The mod is going away, so check now instead of on the
+            // timer: no window may be left minimized.
+            Sleep(kVerifyDelayMs);
+            OnVerifyTimer();
+        }
     }
+    CancelVerify();
     if (g_foregroundHook) {
         UnhookWinEvent(g_foregroundHook);
         g_foregroundHook = nullptr;
