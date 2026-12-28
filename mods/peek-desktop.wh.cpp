@@ -1,7 +1,7 @@
 // ==WindhawkMod==
 // @id              peek-desktop
 // @name            Peek Desktop
-// @description     Click empty wallpaper to reveal your desktop, macOS Sonoma style: windows slide to the screen edges or minimize. Extras: hold to peek, per-monitor peek, middle-click Task View, scroll to switch desktops.
+// @description     Click empty wallpaper to reveal your desktop, macOS style: windows pour into the taskbar (Genie), slide to the edges or minimize. Extras: hold to peek, per-monitor peek, middle-click Task View, scroll to switch desktops.
 // @version         1.3
 // @author          Daboor
 // @github          https://github.com/Daboor-14
@@ -31,13 +31,22 @@ For peeking from empty taskbar space, see the
 [Click on empty taskbar space](https://windhawk.net/mods/taskbar-empty-space-clicks)
 mod, which has a "Show desktop" action.
 
-## Slide away like macOS
+## macOS animations
 
-Set **Peek style** to *Slide to the screen edges* and your windows glide
-to the sides of the screen, leaving a sliver of each in view, then glide
-back when you click the wallpaper again. Click a sliver (or its taskbar
-button) to bring that app back. Windows of apps running as
-administrator can't be moved by Explorer, so they are minimized instead.
+Set **Peek style** to one of the macOS looks:
+
+- **Suck into the taskbar (Genie)** — click the wallpaper and each
+  window narrows from the bottom and pours down into the taskbar, like
+  the Genie effect on macOS. Click the wallpaper again (or an app's
+  taskbar button) and it pours back out.
+- **Slide to the screen edges** — windows glide to the sides of the
+  screen, leaving a sliver of each in view, like macOS Sonoma. Click a
+  sliver to bring that app back.
+
+Windows of apps running as administrator can't be moved by Explorer, so
+they are minimized instead. If Explorer crashes while windows are
+hidden by the Genie style, they are put back the next time the mod
+starts.
 
 ## Extras
 
@@ -59,10 +68,11 @@ Each extra has its own setting and is off by default.
 
 ## Settings
 
-- **Peek style** — Windows' own Show Desktop (windows are minimized), or
-  slide them to the screen edges, macOS style.
-- **Slide animation duration** — how long the slide takes; 0 moves the
-  windows at once.
+- **Peek style** — Windows' own Show Desktop (windows are minimized),
+  the macOS Genie effect into the taskbar, or a slide to the screen
+  edges.
+- **Animation duration** — how long the Genie or slide animation takes;
+  0 hides the windows at once.
 - **Peek scope** — all monitors, or only the monitor you clicked.
 - **Require double-click** — require a double-click on the desktop
   instead of a single click to peek. A single click still ends an
@@ -100,10 +110,11 @@ Each extra has its own setting and is off by default.
   $description: How windows get out of the way
   $options:
   - showDesktop: Windows Show Desktop (minimize)
-  - flyAway: Slide to the screen edges (macOS)
-- AnimationDuration: 300
-  $name: Slide animation duration (ms)
-  $description: How long windows take to slide away and back with the macOS style, 0 for no animation (0-1000)
+  - genie: Suck into the taskbar (macOS Genie)
+  - flyAway: Slide to the screen edges (macOS Sonoma)
+- AnimationDuration: 450
+  $name: Animation duration (ms)
+  $description: How long the Genie and slide animations take, 0 for no animation (0-1500)
 - PeekScope: allMonitors
   $name: Peek scope
   $description: Which windows a peek hides
@@ -151,6 +162,8 @@ Each extra has its own setting and is off by default.
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cwchar>
 #include <initializer_list>
 #include <iterator>
 #include <mutex>
@@ -165,12 +178,12 @@ namespace {
 // ---------------------------------------------------------------- settings
 
 enum PeekScope { kScopeAllMonitors = 0, kScopeClickedMonitor = 1 };
-enum PeekStyle { kStyleShowDesktop = 0, kStyleFlyAway = 1 };
+enum PeekStyle { kStyleShowDesktop = 0, kStyleFlyAway = 1, kStyleGenie = 2 };
 enum MiddleClickAction { kMiddleNone = 0, kMiddleTaskView = 1, kMiddlePeek = 2 };
 
 struct Settings {
     std::atomic<int> peekStyle{kStyleShowDesktop};
-    std::atomic<int> animationMs{300};
+    std::atomic<int> animationMs{450};
     std::atomic<int> peekScope{kScopeAllMonitors};
     std::atomic<bool> requireDoubleClick{false};
     std::atomic<bool> pauseWhileFullscreen{true};
@@ -187,11 +200,12 @@ Settings g_settings;
 
 void LoadSettings() {
     PCWSTR style = Wh_GetStringSetting(L"PeekStyle");
-    g_settings.peekStyle =
-        wcscmp(style, L"flyAway") == 0 ? kStyleFlyAway : kStyleShowDesktop;
+    g_settings.peekStyle = wcscmp(style, L"flyAway") == 0 ? kStyleFlyAway
+                           : wcscmp(style, L"genie") == 0 ? kStyleGenie
+                                                          : kStyleShowDesktop;
     Wh_FreeStringSetting(style);
     g_settings.animationMs =
-        std::clamp(Wh_GetIntSetting(L"AnimationDuration"), 0, 1000);
+        std::clamp(Wh_GetIntSetting(L"AnimationDuration"), 0, 1500);
 
     PCWSTR scope = Wh_GetStringSetting(L"PeekScope");
     g_settings.peekScope = wcscmp(scope, L"clickedMonitor") == 0
@@ -260,8 +274,11 @@ HWND g_lastForeground = nullptr;
 // How the current peek hid the windows: Explorer's Show Desktop toggle
 // (all monitors), or minimizing the clicked monitor's windows itself.
 bool g_peekMinimizedItself = false;
-// The current peek slid the windows to the screen edges.
+// The current peek moved the windows itself: slid them to the screen
+// edges, or (g_peekGenie) poured them into the taskbar and parked them
+// off screen.
 bool g_peekFlewAway = false;
+bool g_peekGenie = false;
 // The window to focus again when a per-monitor peek ends.
 HWND g_refocusTarget = nullptr;
 // After restoring, a window is raised (or focused) again once the
@@ -1091,9 +1108,303 @@ void SlideWindows(std::vector<SlideMove> moves) {
     DestroyWindow(overlay);
 }
 
+// ------------------------------------------------------------------- genie
+// The macOS Genie effect. A window can't be bent, but its picture can be
+// cut into thin horizontal strips, one DWM thumbnail each: giving every
+// strip its own width and height draws the window narrowing from the
+// bottom and pouring into the taskbar. Meanwhile the real window waits
+// off screen, where it stays while the peek lasts.
+
+struct GenieMove {
+    HWND hwnd;
+    RECT window;  // where the window is shown when not in the taskbar
+    RECT parked;  // off screen, while hidden
+};
+
+// Where a window pours into: a spot on its monitor's taskbar, toward the
+// middle (where Windows 11 puts the icons) and below the window.
+struct GenieTarget {
+    double iconLeft;
+    double iconRight;
+    double edge;  // the taskbar's middle line
+    bool up;      // taskbar at the top
+};
+
+GenieTarget GetGenieTarget(HWND hwnd, const RECT& rect) {
+    GenieTarget target{};
+    HMONITOR monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{sizeof(info)};
+    GetMonitorInfoW(monitor, &info);
+    const RECT& mon = info.rcMonitor;
+    const RECT& work = info.rcWork;
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (!dpi) {
+        dpi = 96;
+    }
+    double iconWidth = MulDiv(44, dpi, 96);
+    double monCenter = (mon.left + mon.right) / 2.0;
+    double winCenter = (rect.left + rect.right) / 2.0;
+    double center = monCenter + (winCenter - monCenter) * 0.4;
+    center = std::clamp(center, mon.left + iconWidth, mon.right - iconWidth);
+    target.iconLeft = center - iconWidth / 2;
+    target.iconRight = center + iconWidth / 2;
+    if (work.top > mon.top && work.bottom >= mon.bottom) {
+        target.up = true;
+        target.edge = (mon.top + work.top) / 2.0;
+    } else {
+        target.up = false;
+        target.edge = work.bottom < mon.bottom
+                          ? (work.bottom + mon.bottom) / 2.0
+                          : mon.bottom;
+    }
+    return target;
+}
+
+double Clamp01(double v) { return std::clamp(v, 0.0, 1.0); }
+double Lerp(double a, double b, double t) { return a + (b - a) * t; }
+double SmoothStep(double t) { return t * t * (3 - 2 * t); }
+
+// Lay out a window's strips at progress p: 0 is the window in place, 1
+// is all of it inside the taskbar.
+void LayoutGenie(const GenieMove& move, const GenieTarget& target,
+                 const std::vector<HTHUMBNAIL>& strips, SIZE source,
+                 const RECT& bounds, double p) {
+    // Work in "down" coordinates (toward the taskbar is +y), so a taskbar
+    // at the top is the same math flipped.
+    double sign = target.up ? -1 : 1;
+    double top = target.up ? -move.window.bottom : move.window.top;
+    double bottom = target.up ? -move.window.top : move.window.bottom;
+    double edge = std::max(sign * target.edge, bottom);
+
+    // First the bottom stretches down to the taskbar while the sides
+    // curve in; then the whole window pours down after it.
+    double bend = EaseInOutCubic(Clamp01(p / 0.5));
+    double pour = EaseInOutCubic(Clamp01((p - 0.3) / 0.7));
+    double yBottom = Lerp(bottom, edge, bend);
+    double yTop = Lerp(top, edge, pour);
+    double span = std::max(1.0, edge - top);
+
+    int n = (int)strips.size();
+    for (int i = 0; i < n; i++) {
+        double y0 = Lerp(yTop, yBottom, (double)i / n);
+        double y1 = Lerp(yTop, yBottom, (double)(i + 1) / n);
+        double pinch = bend * SmoothStep(Clamp01(((y0 + y1) / 2 - top) / span));
+        double left = Lerp(move.window.left, target.iconLeft, pinch);
+        double right = Lerp(move.window.right, target.iconRight, pinch);
+
+        RECT dest;
+        dest.left = (LONG)std::lround(left);
+        dest.right = (LONG)std::lround(right);
+        // Strip edges come from the same rounding, so strips never gap.
+        LONG a = (LONG)std::lround(y0 * sign);
+        LONG b = (LONG)std::lround(y1 * sign);
+        dest.top = std::min(a, b);
+        dest.bottom = std::max(a, b);
+        OffsetRect(&dest, -bounds.left, -bounds.top);
+
+        // Strip i counted from the taskbar side's far end of the window.
+        int s0 = MulDiv(i, source.cy, n);
+        int s1 = MulDiv(i + 1, source.cy, n);
+        RECT src = target.up ? RECT{0, source.cy - s1, source.cx, source.cy - s0}
+                             : RECT{0, s0, source.cx, s1};
+
+        DWM_THUMBNAIL_PROPERTIES props{};
+        props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE |
+                        DWM_TNP_VISIBLE | DWM_TNP_OPACITY |
+                        DWM_TNP_SOURCECLIENTAREAONLY;
+        props.rcDestination = dest;
+        props.rcSource = src;
+        props.fVisible = dest.bottom > dest.top && dest.right > dest.left &&
+                         src.bottom > src.top;
+        props.opacity = 255;
+        props.fSourceClientAreaOnly = FALSE;
+        DwmUpdateThumbnailProperties(strips[i], &props);
+    }
+}
+
+// Pour the windows into the taskbar (in = true) or back out of it.
+void GenieWindows(std::vector<GenieMove> moves, bool in) {
+    if (moves.empty()) {
+        return;
+    }
+    int durationMs = g_settings.animationMs.load();
+    RECT bounds{};
+    HWND overlay = durationMs > 0 ? CreateOverlay(&bounds) : nullptr;
+    if (!overlay) {
+        for (const GenieMove& move : moves) {
+            MoveWindowAsync(move.hwnd, in ? move.parked : move.window);
+        }
+        return;
+    }
+
+    std::vector<HWND> zOrder;
+    EnumWindows(ZOrderEnumProc, (LPARAM)&zOrder);
+    auto depth = [&zOrder](HWND hwnd) {
+        return std::find(zOrder.begin(), zOrder.end(), hwnd) - zOrder.begin();
+    };
+    std::sort(moves.begin(), moves.end(),
+              [&depth](const GenieMove& a, const GenieMove& b) {
+                  return depth(a.hwnd) > depth(b.hwnd);
+              });
+
+    // A budget of strips shared by all windows, so many windows don't
+    // flood DWM with updates.
+    int perWindow = std::clamp(240 / (int)moves.size(), 12, 48);
+
+    struct Animated {
+        std::vector<HTHUMBNAIL> strips;
+        SIZE source{};
+        GenieTarget target{};
+    };
+    std::vector<Animated> animated(moves.size());
+    double startP = in ? 0 : 1;
+    for (size_t i = 0; i < moves.size(); i++) {
+        Animated& a = animated[i];
+        a.target = GetGenieTarget(moves[i].hwnd, moves[i].window);
+        for (int k = 0; k < perWindow; k++) {
+            HTHUMBNAIL strip = nullptr;
+            if (FAILED(DwmRegisterThumbnail(overlay, moves[i].hwnd, &strip))) {
+                break;
+            }
+            a.strips.push_back(strip);
+        }
+        if (a.strips.size() != (size_t)perWindow ||
+            FAILED(DwmQueryThumbnailSourceSize(a.strips[0], &a.source)) ||
+            a.source.cx <= 0 || a.source.cy <= 0) {
+            for (HTHUMBNAIL strip : a.strips) {
+                DwmUnregisterThumbnail(strip);
+            }
+            a.strips.clear();
+            continue;
+        }
+        LayoutGenie(moves[i], a.target, a.strips, a.source, bounds, startP);
+    }
+
+    FrameClock clock;
+    SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    clock.WaitFrame();
+    clock.WaitFrame();
+
+    if (in) {
+        // The strips now cover the windows exactly: park the real ones.
+        for (const GenieMove& move : moves) {
+            MoveWindowAsync(move.hwnd, move.parked);
+        }
+        clock.WaitFrame();
+        clock.WaitFrame();
+    }
+
+    LARGE_INTEGER frequency, start, now;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        double t = (double)(now.QuadPart - start.QuadPart) * 1000.0 /
+                   (double)frequency.QuadPart / durationMs;
+        if (t >= 1) {
+            break;
+        }
+        double p = in ? t : 1 - t;
+        for (size_t i = 0; i < moves.size(); i++) {
+            if (!animated[i].strips.empty()) {
+                LayoutGenie(moves[i], animated[i].target, animated[i].strips,
+                            animated[i].source, bounds, p);
+            }
+        }
+        clock.WaitFrame();
+    }
+
+    for (size_t i = 0; i < moves.size(); i++) {
+        if (!animated[i].strips.empty()) {
+            LayoutGenie(moves[i], animated[i].target, animated[i].strips,
+                        animated[i].source, bounds, in ? 1 : 0);
+        }
+    }
+    if (!in) {
+        // Back where the strips ended, then the strips go.
+        for (const GenieMove& move : moves) {
+            MoveWindowAsync(move.hwnd, move.window);
+        }
+        clock.Wait(60);
+    } else {
+        clock.WaitFrame();
+    }
+    for (const Animated& a : animated) {
+        for (HTHUMBNAIL strip : a.strips) {
+            DwmUnregisterThumbnail(strip);
+        }
+    }
+    DestroyWindow(overlay);
+}
+
+// ------------------------------------------------- remembering parked windows
+// Genie windows wait off screen. If Explorer crashes meanwhile, the mod
+// would forget them, so they're also written to the mod's storage and
+// put back when the mod starts again.
+
+constexpr wchar_t kParkedValueName[] = L"ParkedWindows";
+
+void SaveParkedWindows() {
+    if (!g_peekGenie || g_flown.empty()) {
+        Wh_DeleteValue(kParkedValueName);
+        return;
+    }
+    std::wstring value;
+    wchar_t entry[160];
+    for (const FlownWindow& flown : g_flown) {
+        swprintf_s(entry, L"%llx,%ld,%ld,%ld,%ld,%ld,%ld;",
+                   (unsigned long long)(ULONG_PTR)flown.hwnd,
+                   flown.original.left, flown.original.top,
+                   flown.original.right, flown.original.bottom,
+                   flown.parked.left, flown.parked.top);
+        value += entry;
+    }
+    Wh_SetStringValue(kParkedValueName, value.c_str());
+}
+
+// Worker thread, at start.
+void RecoverParkedWindows() {
+    std::vector<wchar_t> buffer(32768);
+    size_t length =
+        Wh_GetStringValue(kParkedValueName, buffer.data(), buffer.size());
+    if (!length) {
+        return;
+    }
+    Wh_DeleteValue(kParkedValueName);
+    int recovered = 0;
+    const wchar_t* p = buffer.data();
+    while (*p) {
+        unsigned long long handle = 0;
+        RECT original{};
+        POINT parked{};
+        int consumed = 0;
+        if (swscanf_s(p, L"%llx,%ld,%ld,%ld,%ld,%ld,%ld;%n", &handle,
+                      &original.left, &original.top, &original.right,
+                      &original.bottom, &parked.x, &parked.y,
+                      &consumed) < 7 ||
+            consumed <= 0) {
+            break;
+        }
+        p += consumed;
+        HWND hwnd = (HWND)(ULONG_PTR)handle;
+        RECT now;
+        // Only if it's still parked: the handle may be reused by now.
+        if (IsWindow(hwnd) && GetWindowRect(hwnd, &now) &&
+            abs(now.left - parked.x) <= 2 && abs(now.top - parked.y) <= 2) {
+            MoveWindowAsync(hwnd, original);
+            recovered++;
+        }
+    }
+    if (recovered) {
+        Wh_Log(L"Put back %d windows left hidden by a previous run",
+               recovered);
+    }
+}
+
 // Slide the windows (top-to-bottom z-order, owned popups included) to
 // the screen edges. False if nothing was hidden.
-bool FlyAway(const std::vector<HWND>& windows) {
+bool FlyAway(const std::vector<HWND>& windows, bool genie) {
     g_flown.clear();
     g_flyMinimized.clear();
     std::vector<RECT> monitors;
@@ -1156,22 +1467,36 @@ bool FlyAway(const std::vector<HWND>& windows) {
     }
 
     std::vector<SlideMove> moves;
+    std::vector<GenieMove> genieMoves;
     for (const Plan& plan : plans) {
         if (plan.fly) {
-            g_flown.push_back(
-                {plan.hwnd, plan.rect, plan.target, plan.parked});
-            moves.push_back(
-                {plan.hwnd, plan.rect, plan.target, plan.parked});
+            // With the Genie the window ends up parked, out of sight.
+            g_flown.push_back({plan.hwnd, plan.rect,
+                               genie ? plan.parked : plan.target,
+                               plan.parked});
+            if (genie) {
+                genieMoves.push_back({plan.hwnd, plan.rect, plan.parked});
+            } else {
+                moves.push_back(
+                    {plan.hwnd, plan.rect, plan.target, plan.parked});
+            }
         } else if (plan.minimize) {
             ShowWindowAsync(plan.hwnd, SW_SHOWMINNOACTIVE);
             g_flyMinimized.push_back(plan.hwnd);
         }
     }
+    g_peekGenie = genie;
+    // Before anything moves, so a crash can't lose a window.
+    SaveParkedWindows();
     ULONGLONG slideStart = GetTickCount64();
-    SlideWindows(std::move(moves));
-    Wh_Log(L"Slid %zu windows away in %llu ms, minimized %zu",
-           g_flown.size(), GetTickCount64() - slideStart,
-           g_flyMinimized.size());
+    if (genie) {
+        GenieWindows(std::move(genieMoves), true);
+    } else {
+        SlideWindows(std::move(moves));
+    }
+    Wh_Log(L"Hid %zu windows (%s) in %llu ms, minimized %zu",
+           g_flown.size(), genie ? L"genie" : L"slide",
+           GetTickCount64() - slideStart, g_flyMinimized.size());
     return !g_flown.empty() || !g_flyMinimized.empty();
 }
 
@@ -1185,6 +1510,7 @@ void OnUserMovedWindow(HWND hwnd) {
                              });
     if (it != g_flown.end()) {
         g_flown.erase(it, g_flown.end());
+        SaveParkedWindows();
         Wh_Log(L"A window was moved by hand; leaving it there");
     }
 }
@@ -1197,6 +1523,7 @@ bool CanBringBack(const FlownWindow& flown, RECT* now) {
 // Slide back every window, or only `only` and its owned popups.
 void FlyBack(HWND only) {
     std::vector<SlideMove> moves;
+    std::vector<GenieMove> genieMoves;
     std::vector<FlownWindow> remaining;
     for (const FlownWindow& flown : g_flown) {
         bool selected = !only || flown.hwnd == only ||
@@ -1207,7 +1534,12 @@ void FlyBack(HWND only) {
         }
         RECT now;
         if (CanBringBack(flown, &now)) {
-            moves.push_back({flown.hwnd, now, flown.original, flown.parked});
+            if (g_peekGenie) {
+                genieMoves.push_back({flown.hwnd, flown.original, now});
+            } else {
+                moves.push_back(
+                    {flown.hwnd, now, flown.original, flown.parked});
+            }
         }
     }
     g_flown.swap(remaining);
@@ -1220,7 +1552,12 @@ void FlyBack(HWND only) {
         }
         g_flyMinimized.clear();
     }
-    SlideWindows(std::move(moves));
+    if (g_peekGenie) {
+        GenieWindows(std::move(genieMoves), false);
+    } else {
+        SlideWindows(std::move(moves));
+    }
+    SaveParkedWindows();
 }
 
 // Everything straight back, no animation (unload, Alt+click).
@@ -1232,6 +1569,7 @@ void PutFlownBackNow(bool restoreMinimized) {
         }
     }
     g_flown.clear();
+    SaveParkedWindows();
     if (restoreMinimized) {
         for (auto it = g_flyMinimized.rbegin(); it != g_flyMinimized.rend();
              ++it) {
@@ -1372,6 +1710,10 @@ void EndPeekState() {
     g_peekFlewAway = false;
     g_flown.clear();
     g_flyMinimized.clear();
+    if (g_peekGenie) {
+        g_peekGenie = false;
+        Wh_DeleteValue(kParkedValueName);
+    }
     g_refocusTarget = nullptr;
     g_ignoreRestoreUntil = 0;
 }
@@ -1384,10 +1726,12 @@ void StartPeek(const ClickInfo& info) {
         monitor = MonitorFromPoint(info.screenPoint, MONITOR_DEFAULTTONEAREST);
     }
 
-    if (g_settings.peekStyle == kStyleFlyAway) {
+    if (g_settings.peekStyle == kStyleFlyAway ||
+        g_settings.peekStyle == kStyleGenie) {
         std::vector<HWND> windows = CollectWindows(monitor, true);
         g_trackedWindows.clear();
-        if (windows.empty() || !FlyAway(windows)) {
+        if (windows.empty() ||
+            !FlyAway(windows, g_settings.peekStyle == kStyleGenie)) {
             Wh_Log(L"Nothing to slide away");
             return;
         }
@@ -1402,7 +1746,7 @@ void StartPeek(const ClickInfo& info) {
         // From the end of the slide: foreground changes that queued up
         // while it ran are part of starting the peek.
         g_ignoreRestoreUntil = GetTickCount64() + kPostPeekGraceMs;
-        Wh_Log(L"Peeking (slid away, %s)",
+        Wh_Log(L"Peeking (%s, %s)", g_peekGenie ? L"genie" : L"slid away",
                monitor ? L"one monitor" : L"all monitors");
         return;
     }
@@ -2150,6 +2494,7 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
     // Window and monitor rectangles in physical pixels, so slides line
     // up on monitors with different scaling.
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    RecoverParkedWindows();
 
     g_foregroundHook = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
