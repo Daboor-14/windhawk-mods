@@ -988,12 +988,43 @@ class FrameClock {
         }
         Sleep((DWORD)std::max(1.0, ms));
     }
-    void WaitFrame() { Wait(periodMs_); }
+    // Sleep until just after the screen's next refresh, so all of a
+    // frame's updates are made early in the same refresh and are shown
+    // together (thumbnail updates can't be batched: if a refresh falls
+    // in the middle of them, half the strips show the old frame, which
+    // looks torn). Frames are also evenly spaced, whatever the updates
+    // cost.
+    void WaitFrame() {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        UINT64 t = (UINT64)now.QuadPart;
+        DWM_TIMING_INFO timing{};
+        timing.cbSize = sizeof(timing);
+        double waitMs = periodMs_;
+        if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing)) &&
+            timing.qpcRefreshPeriod > 0 && timing.qpcVBlank > 0) {
+            UINT64 period = timing.qpcRefreshPeriod;
+            UINT64 vblank = timing.qpcVBlank;
+            UINT64 next = vblank > t
+                              ? vblank
+                              : vblank + ((t - vblank) / period + 1) * period;
+            // One update per refresh, never two in the same one.
+            if (lastTarget_ && next < lastTarget_ + period / 2) {
+                next += period;
+            }
+            lastTarget_ = next;
+            UINT64 offset = (UINT64)frequency_.QuadPart / 1000;  // 1 ms
+            waitMs = (double)(next + offset - t) * 1000.0 /
+                     (double)frequency_.QuadPart;
+        }
+        Wait(std::clamp(waitMs, 0.5, 40.0));
+    }
 
    private:
     HANDLE timer_ = nullptr;
     LARGE_INTEGER frequency_{};
     double periodMs_ = 1000.0 / 60.0;
+    UINT64 lastTarget_ = 0;
 };
 
 double EaseInOutCubic(double t) {
@@ -1200,6 +1231,12 @@ void LayoutGenie(const GenieMove& move, const GenieTarget& target,
         LONG b = (LONG)std::lround(y1 * sign);
         dest.top = std::min(a, b);
         dest.bottom = std::max(a, b);
+        bool visible = dest.bottom > dest.top && dest.right > dest.left;
+        if (visible && i < n - 1) {
+            // Overlap the next strip by a pixel, so no seam shows
+            // between them when they're scaled.
+            dest.bottom++;
+        }
         OffsetRect(&dest, -bounds.left, -bounds.top);
 
         // Strip i counted from the taskbar side's far end of the window.
@@ -1214,8 +1251,7 @@ void LayoutGenie(const GenieMove& move, const GenieTarget& target,
                         DWM_TNP_SOURCECLIENTAREAONLY;
         props.rcDestination = dest;
         props.rcSource = src;
-        props.fVisible = dest.bottom > dest.top && dest.right > dest.left &&
-                         src.bottom > src.top;
+        props.fVisible = visible && src.bottom > src.top;
         props.opacity = 255;
         props.fSourceClientAreaOnly = FALSE;
         DwmUpdateThumbnailProperties(strips[i], &props);
@@ -1247,9 +1283,22 @@ void GenieWindows(std::vector<GenieMove> moves, bool in) {
                   return depth(a.hwnd) > depth(b.hwnd);
               });
 
-    // A budget of strips shared by all windows, so many windows don't
-    // flood DWM with updates.
-    int perWindow = std::clamp(240 / (int)moves.size(), 12, 48);
+    // Thin strips (about 6 px each) keep the curved sides smooth. A
+    // budget shared by all windows keeps many windows from flooding DWM
+    // with updates.
+    constexpr int kStripBudget = 320;
+    std::vector<int> stripCounts(moves.size());
+    int totalStrips = 0;
+    for (size_t i = 0; i < moves.size(); i++) {
+        int height = moves[i].window.bottom - moves[i].window.top;
+        stripCounts[i] = std::clamp(height / 6, 24, 160);
+        totalStrips += stripCounts[i];
+    }
+    if (totalStrips > kStripBudget) {
+        for (int& count : stripCounts) {
+            count = std::max(16, count * kStripBudget / totalStrips);
+        }
+    }
 
     struct Animated {
         std::vector<HTHUMBNAIL> strips;
@@ -1261,6 +1310,7 @@ void GenieWindows(std::vector<GenieMove> moves, bool in) {
     for (size_t i = 0; i < moves.size(); i++) {
         Animated& a = animated[i];
         a.target = GetGenieTarget(moves[i].hwnd, moves[i].window);
+        int perWindow = stripCounts[i];
         for (int k = 0; k < perWindow; k++) {
             HTHUMBNAIL strip = nullptr;
             if (FAILED(DwmRegisterThumbnail(overlay, moves[i].hwnd, &strip))) {
@@ -1295,9 +1345,12 @@ void GenieWindows(std::vector<GenieMove> moves, bool in) {
         clock.WaitFrame();
     }
 
-    LARGE_INTEGER frequency, start, now;
+    LARGE_INTEGER frequency, start, now, done;
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&start);
+    int frames = 0;
+    double worstUpdateMs = 0;
+    double totalUpdateMs = 0;
     for (;;) {
         QueryPerformanceCounter(&now);
         double t = (double)(now.QuadPart - start.QuadPart) * 1000.0 /
@@ -1312,8 +1365,21 @@ void GenieWindows(std::vector<GenieMove> moves, bool in) {
                             animated[i].source, bounds, p);
             }
         }
+        QueryPerformanceCounter(&done);
+        double updateMs = (double)(done.QuadPart - now.QuadPart) * 1000.0 /
+                          (double)frequency.QuadPart;
+        worstUpdateMs = std::max(worstUpdateMs, updateMs);
+        totalUpdateMs += updateMs;
+        frames++;
         clock.WaitFrame();
     }
+    int stripTotal = 0;
+    for (const Animated& a : animated) {
+        stripTotal += (int)a.strips.size();
+    }
+    Wh_Log(L"Genie: %d frames, %d strips, update avg %.1f ms, worst %.1f ms",
+           frames, stripTotal, frames ? totalUpdateMs / frames : 0.0,
+           worstUpdateMs);
 
     for (size_t i = 0; i < moves.size(); i++) {
         if (!animated[i].strips.empty()) {
