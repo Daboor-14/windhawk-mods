@@ -1,13 +1,13 @@
 // ==WindhawkMod==
 // @id              peek-desktop
 // @name            Peek Desktop
-// @description     Click empty wallpaper to reveal your desktop, macOS Sonoma style. Optional extras: hold to peek, per-monitor peek, middle-click Task View, scroll to switch desktops, Alt+click a taskbar app to hide others.
-// @version         1.2
+// @description     Click empty wallpaper to reveal your desktop, macOS Sonoma style: windows slide to the screen edges or minimize. Extras: hold to peek, per-monitor peek, middle-click Task View, scroll to switch desktops.
+// @version         1.3
 // @author          Daboor
 // @github          https://github.com/Daboor-14
 // @include         explorer.exe
 // @license         MIT
-// @compilerOptions -lcomctl32 -lshell32 -ldwmapi
+// @compilerOptions -lcomctl32 -lshell32 -ldwmapi -ladvapi32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -31,6 +31,14 @@ For peeking from empty taskbar space, see the
 [Click on empty taskbar space](https://windhawk.net/mods/taskbar-empty-space-clicks)
 mod, which has a "Show desktop" action.
 
+## Slide away like macOS
+
+Set **Peek style** to *Slide to the screen edges* and your windows glide
+to the sides of the screen, leaving a sliver of each in view, then glide
+back when you click the wallpaper again. Click a sliver (or its taskbar
+button) to bring that app back. Windows of apps running as
+administrator can't be moved by Explorer, so they are minimized instead.
+
 ## Extras
 
 Each extra has its own setting and is off by default.
@@ -51,6 +59,10 @@ Each extra has its own setting and is off by default.
 
 ## Settings
 
+- **Peek style** — Windows' own Show Desktop (windows are minimized), or
+  slide them to the screen edges, macOS style.
+- **Slide animation duration** — how long the slide takes; 0 moves the
+  windows at once.
 - **Peek scope** — all monitors, or only the monitor you clicked.
 - **Require double-click** — require a double-click on the desktop
   instead of a single click to peek. A single click still ends an
@@ -83,6 +95,15 @@ Each extra has its own setting and is off by default.
 
 // ==WindhawkModSettings==
 /*
+- PeekStyle: showDesktop
+  $name: Peek style
+  $description: How windows get out of the way
+  $options:
+  - showDesktop: Windows Show Desktop (minimize)
+  - flyAway: Slide to the screen edges (macOS)
+- AnimationDuration: 300
+  $name: Slide animation duration (ms)
+  $description: How long windows take to slide away and back with the macOS style, 0 for no animation (0-1000)
 - PeekScope: allMonitors
   $name: Peek scope
   $description: Which windows a peek hides
@@ -144,9 +165,12 @@ namespace {
 // ---------------------------------------------------------------- settings
 
 enum PeekScope { kScopeAllMonitors = 0, kScopeClickedMonitor = 1 };
+enum PeekStyle { kStyleShowDesktop = 0, kStyleFlyAway = 1 };
 enum MiddleClickAction { kMiddleNone = 0, kMiddleTaskView = 1, kMiddlePeek = 2 };
 
 struct Settings {
+    std::atomic<int> peekStyle{kStyleShowDesktop};
+    std::atomic<int> animationMs{300};
     std::atomic<int> peekScope{kScopeAllMonitors};
     std::atomic<bool> requireDoubleClick{false};
     std::atomic<bool> pauseWhileFullscreen{true};
@@ -162,6 +186,13 @@ struct Settings {
 Settings g_settings;
 
 void LoadSettings() {
+    PCWSTR style = Wh_GetStringSetting(L"PeekStyle");
+    g_settings.peekStyle =
+        wcscmp(style, L"flyAway") == 0 ? kStyleFlyAway : kStyleShowDesktop;
+    Wh_FreeStringSetting(style);
+    g_settings.animationMs =
+        std::clamp(Wh_GetIntSetting(L"AnimationDuration"), 0, 1000);
+
     PCWSTR scope = Wh_GetStringSetting(L"PeekScope");
     g_settings.peekScope = wcscmp(scope, L"clickedMonitor") == 0
                                ? kScopeClickedMonitor
@@ -228,6 +259,8 @@ HWND g_lastForeground = nullptr;
 // How the current peek hid the windows: Explorer's Show Desktop toggle
 // (all monitors), or minimizing the clicked monitor's windows itself.
 bool g_peekMinimizedItself = false;
+// The current peek slid the windows to the screen edges.
+bool g_peekFlewAway = false;
 // The window to focus again when a per-monitor peek ends.
 HWND g_refocusTarget = nullptr;
 // After restoring, a window is raised (or focused) again once the
@@ -672,6 +705,481 @@ void RestoreTrackedWindows(HWND skip) {
     g_trackedWindows.clear();
 }
 
+// ----------------------------------------------------------------- fly away
+// The macOS Sonoma look: windows slide to the screen edges, leaving a
+// sliver of each in view, and slide back when the peek ends. Worker
+// thread only.
+//
+// While a window moves it is drawn by a DWM thumbnail on a transparent
+// overlay, so the slide is smooth whatever the app is doing; the real
+// window waits just off screen and is put in place when the slide ends.
+
+constexpr int kSliverDip = 56;     // how much of a window stays in view
+constexpr int kParkGapDip = 16;    // parked windows are this far off screen
+constexpr wchar_t kOverlayClassName[] = L"WindhawkPeekDesktopSlideOverlay";
+
+struct FlownWindow {
+    HWND hwnd;
+    RECT original;  // where it was before the peek
+    RECT target;    // at the screen edge
+    RECT parked;    // fully off screen, past the target
+};
+
+std::vector<FlownWindow> g_flown;
+// Windows that couldn't be moved (elevated, hung, no free screen edge):
+// minimized instead, and restored when the peek ends.
+std::vector<HWND> g_flyMinimized;
+bool g_overlayClassRegistered = false;
+
+HMODULE GetThisModule() {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCWSTR)&GetThisModule, &module);
+    return module;
+}
+
+bool IsProcessElevated(HANDLE process) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) {
+        return false;
+    }
+    TOKEN_ELEVATION elevation{};
+    DWORD size = 0;
+    bool elevated = GetTokenInformation(token, TokenElevation, &elevation,
+                                        sizeof(elevation), &size) &&
+                    elevation.TokenIsElevated;
+    CloseHandle(token);
+    return elevated;
+}
+
+// Explorer can't move windows of apps running as administrator (UIPI),
+// and moving a hung window would never happen.
+bool CanMoveWindow(HWND hwnd) {
+    if (IsHungAppWindow(hwnd)) {
+        return false;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid) {
+        return false;
+    }
+    if (pid == GetCurrentProcessId()) {
+        return true;
+    }
+    HANDLE process =
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) {
+        return false;
+    }
+    HANDLE token = nullptr;
+    bool movable = false;
+    if (OpenProcessToken(process, TOKEN_QUERY, &token)) {
+        TOKEN_ELEVATION elevation{};
+        DWORD size = 0;
+        if (GetTokenInformation(token, TokenElevation, &elevation,
+                                sizeof(elevation), &size)) {
+            movable = !elevation.TokenIsElevated ||
+                      IsProcessElevated(GetCurrentProcess());
+        }
+        CloseHandle(token);
+    }
+    CloseHandle(process);
+    return movable;
+}
+
+BOOL CALLBACK CollectMonitorProc(HMONITOR, HDC, LPRECT rect, LPARAM lParam) {
+    ((std::vector<RECT>*)lParam)->push_back(*rect);
+    return TRUE;
+}
+
+bool OverlapsAnyMonitor(const RECT& area, const std::vector<RECT>& monitors) {
+    for (const RECT& monitor : monitors) {
+        RECT overlap;
+        if (IntersectRect(&overlap, &area, &monitor)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Slide toward the nearer side, leaving a sliver in view. A side only
+// counts if the part pushed off the monitor doesn't land on another
+// monitor; then the other side, the bottom and the top are tried.
+bool ComputeFlyTarget(HWND hwnd, const RECT& rect,
+                      const std::vector<RECT>& monitors, RECT* target,
+                      RECT* parked) {
+    HMONITOR monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfoW(monitor, &info)) {
+        return false;
+    }
+    const RECT& mon = info.rcMonitor;
+    const RECT& work = info.rcWork;
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (!dpi) {
+        dpi = 96;
+    }
+    int sliver = MulDiv(kSliverDip, dpi, 96);
+    int gap = MulDiv(kParkGapDip, dpi, 96);
+    int width = rect.right - rect.left;
+    int height = rect.bottom - rect.top;
+
+    enum Edge { kLeft, kRight, kBottom, kTop };
+    bool leftFirst = (rect.left + rect.right) / 2 < (mon.left + mon.right) / 2;
+    Edge order[] = {leftFirst ? kLeft : kRight, leftFirst ? kRight : kLeft,
+                    kBottom, kTop};
+    for (Edge edge : order) {
+        RECT to = rect;
+        RECT park = rect;
+        RECT offscreen;
+        switch (edge) {
+            case kLeft:
+                to.left = work.left + sliver - width;
+                to.right = to.left + width;
+                park.right = mon.left - gap;
+                park.left = park.right - width;
+                offscreen = {park.left, rect.top, mon.left, rect.bottom};
+                break;
+            case kRight:
+                to.left = work.right - sliver;
+                to.right = to.left + width;
+                park.left = mon.right + gap;
+                park.right = park.left + width;
+                offscreen = {mon.right, rect.top, park.right, rect.bottom};
+                break;
+            case kBottom:
+                to.top = work.bottom - sliver;
+                to.bottom = to.top + height;
+                park.top = mon.bottom + gap;
+                park.bottom = park.top + height;
+                offscreen = {rect.left, mon.bottom, rect.right, park.bottom};
+                break;
+            case kTop:
+                to.top = work.top + sliver - height;
+                to.bottom = to.top + height;
+                park.bottom = mon.top - gap;
+                park.top = park.bottom - height;
+                offscreen = {rect.left, park.top, rect.right, mon.top};
+                break;
+        }
+        if (OverlapsAnyMonitor(offscreen, monitors)) {
+            continue;
+        }
+        *target = to;
+        *parked = park;
+        return true;
+    }
+    return false;
+}
+
+void MoveWindowAsync(HWND hwnd, const RECT& rect) {
+    SetWindowPos(hwnd, nullptr, rect.left, rect.top, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+                     SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+}
+
+HWND CreateOverlay(RECT* bounds) {
+    HMODULE module = GetThisModule();
+    if (!g_overlayClassRegistered) {
+        // DefWindowProcW as the window procedure: nothing of the mod
+        // runs in the overlay, even if the class outlives it.
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = module;
+        wc.lpszClassName = kOverlayClassName;
+        if (!RegisterClassW(&wc) &&
+            GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return nullptr;
+        }
+        g_overlayClassRegistered = true;
+    }
+    bounds->left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    bounds->top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    bounds->right = bounds->left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    bounds->bottom = bounds->top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    // No redirection bitmap: the overlay itself is fully transparent, and
+    // only the thumbnails on it are drawn.
+    return CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+            WS_EX_NOREDIRECTIONBITMAP,
+        kOverlayClassName, L"", WS_POPUP, bounds->left, bounds->top,
+        bounds->right - bounds->left, bounds->bottom - bounds->top, nullptr,
+        nullptr, module, nullptr);
+}
+
+void SetThumbnailRect(HTHUMBNAIL thumbnail, RECT rect, const RECT& bounds) {
+    OffsetRect(&rect, -bounds.left, -bounds.top);
+    DWM_THUMBNAIL_PROPERTIES props{};
+    props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE |
+                    DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+    props.rcDestination = rect;
+    props.fVisible = TRUE;
+    props.opacity = 255;
+    props.fSourceClientAreaOnly = FALSE;
+    DwmUpdateThumbnailProperties(thumbnail, &props);
+}
+
+// Wait for the next frame on screen.
+void WaitFrame() {
+    if (FAILED(DwmFlush())) {
+        Sleep(16);
+    }
+}
+
+double EaseInOutCubic(double t) {
+    return t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) * (-2 * t + 2) *
+                                             (-2 * t + 2) / 2;
+}
+
+struct SlideMove {
+    HWND hwnd;
+    RECT from;
+    RECT to;
+    RECT parked;
+};
+
+BOOL CALLBACK ZOrderEnumProc(HWND hwnd, LPARAM lParam) {
+    ((std::vector<HWND>*)lParam)->push_back(hwnd);
+    return TRUE;
+}
+
+// Slide the windows from `from` to `to`. Without an overlay (or with
+// the animation turned off) they are simply moved.
+void SlideWindows(std::vector<SlideMove> moves) {
+    if (moves.empty()) {
+        return;
+    }
+    int durationMs = g_settings.animationMs.load();
+    RECT bounds{};
+    HWND overlay = durationMs > 0 ? CreateOverlay(&bounds) : nullptr;
+    if (!overlay) {
+        for (const SlideMove& move : moves) {
+            MoveWindowAsync(move.hwnd, move.to);
+        }
+        return;
+    }
+
+    // Current z-order, bottom-most first: later thumbnails are drawn on
+    // top of earlier ones.
+    std::vector<HWND> zOrder;
+    EnumWindows(ZOrderEnumProc, (LPARAM)&zOrder);
+    auto depth = [&zOrder](HWND hwnd) {
+        return std::find(zOrder.begin(), zOrder.end(), hwnd) - zOrder.begin();
+    };
+    std::sort(moves.begin(), moves.end(),
+              [&depth](const SlideMove& a, const SlideMove& b) {
+                  return depth(a.hwnd) > depth(b.hwnd);
+              });
+
+    std::vector<HTHUMBNAIL> thumbnails(moves.size(), nullptr);
+    for (size_t i = 0; i < moves.size(); i++) {
+        if (SUCCEEDED(DwmRegisterThumbnail(overlay, moves[i].hwnd,
+                                           &thumbnails[i]))) {
+            SetThumbnailRect(thumbnails[i], moves[i].from, bounds);
+        } else {
+            thumbnails[i] = nullptr;
+        }
+    }
+    SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    WaitFrame();
+    WaitFrame();
+
+    // The thumbnails now cover the windows: park the real ones off
+    // screen, so they don't show through while their thumbnails move.
+    for (size_t i = 0; i < moves.size(); i++) {
+        MoveWindowAsync(moves[i].hwnd,
+                        thumbnails[i] ? moves[i].parked : moves[i].to);
+    }
+    WaitFrame();
+    WaitFrame();
+
+    LARGE_INTEGER frequency, start, now;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        double t = (double)(now.QuadPart - start.QuadPart) * 1000.0 /
+                   (double)frequency.QuadPart / durationMs;
+        if (t >= 1) {
+            break;
+        }
+        double e = EaseInOutCubic(t);
+        for (size_t i = 0; i < moves.size(); i++) {
+            if (!thumbnails[i]) {
+                continue;
+            }
+            const RECT& a = moves[i].from;
+            const RECT& b = moves[i].to;
+            int dx = (int)((b.left - a.left) * e);
+            int dy = (int)((b.top - a.top) * e);
+            RECT rect = a;
+            OffsetRect(&rect, dx, dy);
+            SetThumbnailRect(thumbnails[i], rect, bounds);
+        }
+        WaitFrame();
+    }
+
+    // Put the real windows where the thumbnails ended, give the apps a
+    // moment to get there, then take the overlay away.
+    for (size_t i = 0; i < moves.size(); i++) {
+        if (thumbnails[i]) {
+            SetThumbnailRect(thumbnails[i], moves[i].to, bounds);
+            MoveWindowAsync(moves[i].hwnd, moves[i].to);
+        }
+    }
+    WaitFrame();
+    Sleep(40);
+    WaitFrame();
+    for (HTHUMBNAIL thumbnail : thumbnails) {
+        if (thumbnail) {
+            DwmUnregisterThumbnail(thumbnail);
+        }
+    }
+    DestroyWindow(overlay);
+}
+
+// Slide the windows (top-to-bottom z-order, owned popups included) to
+// the screen edges. False if nothing was hidden.
+bool FlyAway(const std::vector<HWND>& windows) {
+    g_flown.clear();
+    g_flyMinimized.clear();
+    std::vector<RECT> monitors;
+    EnumDisplayMonitors(nullptr, nullptr, CollectMonitorProc,
+                        (LPARAM)&monitors);
+
+    struct Plan {
+        HWND hwnd;
+        RECT rect;
+        bool fly;
+        bool minimize;
+        RECT target;
+        RECT parked;
+    };
+    std::vector<Plan> plans;
+    for (HWND hwnd : windows) {
+        Plan plan{hwnd, {}, false, false, {}, {}};
+        if (GetWindowRect(hwnd, &plan.rect)) {
+            plans.push_back(plan);
+        }
+    }
+    // Top-level windows first...
+    for (Plan& plan : plans) {
+        if (GetAncestor(plan.hwnd, GA_ROOTOWNER) != plan.hwnd) {
+            continue;
+        }
+        if (CanMoveWindow(plan.hwnd) &&
+            ComputeFlyTarget(plan.hwnd, plan.rect, monitors, &plan.target,
+                             &plan.parked)) {
+            plan.fly = true;
+        } else {
+            plan.minimize = true;
+        }
+    }
+    // ...then owned popups (dialogs, tool palettes) move with their
+    // owner. One whose owner isn't hidden stays where it is; one whose
+    // owner is minimized is hidden along with it.
+    for (Plan& plan : plans) {
+        HWND root = GetAncestor(plan.hwnd, GA_ROOTOWNER);
+        if (!root || root == plan.hwnd) {
+            continue;
+        }
+        auto owner = std::find_if(plans.begin(), plans.end(),
+                                  [root](const Plan& p) {
+                                      return p.hwnd == root;
+                                  });
+        if (owner == plans.end() || !owner->fly ||
+            !CanMoveWindow(plan.hwnd)) {
+            continue;
+        }
+        int dx = owner->target.left - owner->rect.left;
+        int dy = owner->target.top - owner->rect.top;
+        int parkDx = owner->parked.left - owner->rect.left;
+        int parkDy = owner->parked.top - owner->rect.top;
+        plan.target = plan.rect;
+        OffsetRect(&plan.target, dx, dy);
+        plan.parked = plan.rect;
+        OffsetRect(&plan.parked, parkDx, parkDy);
+        plan.fly = true;
+    }
+
+    std::vector<SlideMove> moves;
+    for (const Plan& plan : plans) {
+        if (plan.fly) {
+            g_flown.push_back(
+                {plan.hwnd, plan.rect, plan.target, plan.parked});
+            moves.push_back(
+                {plan.hwnd, plan.rect, plan.target, plan.parked});
+        } else if (plan.minimize) {
+            ShowWindowAsync(plan.hwnd, SW_SHOWMINNOACTIVE);
+            g_flyMinimized.push_back(plan.hwnd);
+        }
+    }
+    SlideWindows(std::move(moves));
+    Wh_Log(L"Slid %zu windows away, minimized %zu", g_flown.size(),
+           g_flyMinimized.size());
+    return !g_flown.empty() || !g_flyMinimized.empty();
+}
+
+// A window the user moved meanwhile (dragged back by its sliver) is
+// left where they put it.
+bool IsStillWhereFlown(const FlownWindow& flown) {
+    RECT now;
+    return IsWindow(flown.hwnd) && !IsIconic(flown.hwnd) &&
+           GetWindowRect(flown.hwnd, &now) &&
+           abs(now.left - flown.target.left) <= 2 &&
+           abs(now.top - flown.target.top) <= 2;
+}
+
+// Slide back every window, or only `only` and its owned popups.
+void FlyBack(HWND only) {
+    std::vector<SlideMove> moves;
+    std::vector<FlownWindow> remaining;
+    for (const FlownWindow& flown : g_flown) {
+        bool selected = !only || flown.hwnd == only ||
+                        GetAncestor(flown.hwnd, GA_ROOTOWNER) == only;
+        if (!selected) {
+            remaining.push_back(flown);
+            continue;
+        }
+        if (IsStillWhereFlown(flown)) {
+            moves.push_back(
+                {flown.hwnd, flown.target, flown.original, flown.parked});
+        }
+    }
+    g_flown.swap(remaining);
+    if (!only) {
+        for (auto it = g_flyMinimized.rbegin(); it != g_flyMinimized.rend();
+             ++it) {
+            if (IsWindow(*it) && IsIconic(*it)) {
+                ShowWindowAsync(*it, SW_SHOWNOACTIVATE);
+            }
+        }
+        g_flyMinimized.clear();
+    }
+    SlideWindows(std::move(moves));
+}
+
+// Everything straight back, no animation (unload, Alt+click).
+void PutFlownBackNow(bool restoreMinimized) {
+    for (const FlownWindow& flown : g_flown) {
+        if (IsStillWhereFlown(flown)) {
+            MoveWindowAsync(flown.hwnd, flown.original);
+        }
+    }
+    g_flown.clear();
+    if (restoreMinimized) {
+        for (auto it = g_flyMinimized.rbegin(); it != g_flyMinimized.rend();
+             ++it) {
+            if (IsWindow(*it) && IsIconic(*it)) {
+                ShowWindowAsync(*it, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+    g_flyMinimized.clear();
+}
+
 // ------------------------------------------------------------- state machine
 // All of these run on the worker thread.
 
@@ -749,7 +1257,7 @@ void OnVerifyTimer() {
         // windows, its Show Desktop state was out of step (it "undid"
         // instead of showing the desktop): hide them directly, and
         // bring them back directly too when the peek ends.
-        if (!g_peeking || g_peekMinimizedItself) {
+        if (!g_peeking || g_peekMinimizedItself || g_peekFlewAway) {
             return;
         }
         int alive = 0;
@@ -798,6 +1306,9 @@ void EndPeekState() {
     g_trackedWindows.clear();
     g_peeking = false;
     g_peekMinimizedItself = false;
+    g_peekFlewAway = false;
+    g_flown.clear();
+    g_flyMinimized.clear();
     g_refocusTarget = nullptr;
     g_ignoreRestoreUntil = 0;
 }
@@ -809,6 +1320,30 @@ void StartPeek(const ClickInfo& info) {
     if (g_settings.peekScope == kScopeClickedMonitor) {
         monitor = MonitorFromPoint(info.screenPoint, MONITOR_DEFAULTTONEAREST);
     }
+
+    if (g_settings.peekStyle == kStyleFlyAway) {
+        std::vector<HWND> windows = CollectWindows(monitor, true);
+        g_trackedWindows.clear();
+        if (windows.empty() || !FlyAway(windows)) {
+            Wh_Log(L"Nothing to slide away");
+            return;
+        }
+        g_peekFlewAway = true;
+        g_peekMinimizedItself = false;
+        g_refocusTarget =
+            std::find(windows.begin(), windows.end(),
+                      info.foregroundAtDown) != windows.end()
+                ? info.foregroundAtDown
+                : nullptr;
+        g_peeking = true;
+        // From the end of the slide: foreground changes that queued up
+        // while it ran are part of starting the peek.
+        g_ignoreRestoreUntil = GetTickCount64() + kPostPeekGraceMs;
+        Wh_Log(L"Peeking (slid away, %s)",
+               monitor ? L"one monitor" : L"all monitors");
+        return;
+    }
+
     g_trackedWindows = CollectWindows(monitor, false);
 
     if (monitor) {
@@ -851,7 +1386,13 @@ void StartPeek(const ClickInfo& info) {
 
 // Restore because the user clicked empty wallpaper again.
 void RestoreViaClick() {
-    if (g_peekMinimizedItself) {
+    if (g_peekFlewAway) {
+        HWND refocus = g_refocusTarget;
+        FlyBack(nullptr);
+        if (refocus) {
+            ScheduleReraise(refocus, true);
+        }
+    } else if (g_peekMinimizedItself) {
         HWND refocus = g_refocusTarget;
         RestoreTrackedWindows(nullptr);
         if (refocus) {
@@ -887,6 +1428,22 @@ void RestoreViaClick() {
 // the setting says so.
 void RestoreViaAppSwitch(HWND trigger) {
     CancelVerify();
+    if (g_peekFlewAway) {
+        if (g_settings.restoreAllOnAppSwitch) {
+            FlyBack(nullptr);
+            EndPeekState();
+            Wh_Log(L"Slid back via app switch");
+        } else {
+            // Only the app picked comes back; the others stay at the
+            // edges until the wallpaper is clicked or they're picked.
+            HWND root = GetAncestor(trigger, GA_ROOTOWNER);
+            FlyBack(root ? root : trigger);
+            if (g_flown.empty() && g_flyMinimized.empty()) {
+                EndPeekState();
+            }
+        }
+        return;
+    }
     if (g_settings.restoreAllOnAppSwitch) {
         RestoreTrackedWindows(trigger);
         // The restores are posted to each app's own thread, so a
@@ -916,6 +1473,11 @@ void OnDesktopClick(const ClickInfo& info) {
 // ------------------------------------------------------------ hide others
 
 void HideOthers(HWND keep) {
+    if (g_peeking && g_peekFlewAway) {
+        // Back in place first, so they're minimized from (and later
+        // restored to) where they belong.
+        PutFlownBackNow(false);
+    }
     HWND keepRoot = GetAncestor(keep, GA_ROOTOWNER);
     if (!keepRoot) {
         keepRoot = keep;
@@ -1515,6 +2077,10 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
     SetEvent(g_workerReady);
 
+    // Window and monitor rectangles in physical pixels, so slides line
+    // up on monitors with different scaling.
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
     g_foregroundHook = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
         ForegroundHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
@@ -1589,7 +2155,11 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
     EndHold();
     CancelReraise();
     CancelVerify();
-    if (g_peeking) {
+    if (g_peeking && g_peekFlewAway) {
+        // The mod is going away: everything straight back, no slide.
+        PutFlownBackNow(true);
+        EndPeekState();
+    } else if (g_peeking) {
         RestoreViaClick();
         CancelReraise();
         if (g_verifyKind == VerifyKind::kAfterRestore) {
@@ -1600,6 +2170,10 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
         }
     }
     CancelVerify();
+    if (g_overlayClassRegistered) {
+        UnregisterClassW(kOverlayClassName, GetThisModule());
+        g_overlayClassRegistered = false;
+    }
     if (g_foregroundHook) {
         UnhookWinEvent(g_foregroundHook);
         g_foregroundHook = nullptr;
