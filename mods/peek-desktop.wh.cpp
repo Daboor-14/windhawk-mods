@@ -70,6 +70,10 @@ Each extra has its own setting and is off by default.
 - A click that closes Start, Search, the notification center or another
   shell flyout doesn't peek, and neither does a click that ends renaming
   a desktop icon.
+- Dialogs from the desktop itself, such as a delete confirmation or
+  Properties, don't end a peek.
+- Desktop replacements such as Coodesker take over the desktop window,
+  so the mod can't see clicks on it.
 - Clicking the wallpaper when there's nothing to hide (for example right
   after Win+D) does nothing, instead of bringing hidden windows back.
 - Hold to peek can't fade windows of apps running as administrator,
@@ -425,6 +429,24 @@ bool IsShellFlyout(HWND hwnd) {
         return false;
     }
     return IsShellHostProcess(hwnd);
+}
+
+// A dialog the desktop itself opened while peeking: delete
+// confirmation, Properties, copy progress, a name conflict. Answering it
+// isn't switching to an app, so it mustn't bring the windows back.
+bool IsDesktopDialog(HWND hwnd) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) {
+        return false;
+    }
+    std::wstring cls = GetClassNameStr(hwnd);
+    if (_wcsicmp(cls.c_str(), L"#32770") == 0 ||
+        _wcsicmp(cls.c_str(), L"OperationStatusWindow") == 0) {
+        return true;
+    }
+    HWND owner = GetWindow(hwnd, GW_OWNER);
+    return owner && IsDesktopParent(GetAncestor(owner, GA_ROOT));
 }
 
 // Alt+Tab and Task View hand the foreground to the picked app while
@@ -941,7 +963,7 @@ void CALLBACK ForegroundHookProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG,
     if (GetTickCount64() < g_ignoreRestoreUntil) {
         return;
     }
-    if (IsShellWindow(hwnd)) {
+    if (IsShellWindow(hwnd) || IsDesktopDialog(hwnd)) {
         return;
     }
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
