@@ -1272,8 +1272,32 @@ void RoundCorners(WindowImage& image, int radius) {
     }
 }
 
+// Whether the window is drawn see-through: a layered window with
+// per-pixel alpha, a color key or less than full opacity (glows, shadows
+// and overlays), or a click-through one. Its picture can't be trusted to
+// look like it does on screen (the clear parts come out black), so it
+// gets no Genie of its own; it just vanishes, which nobody notices.
+bool IsSeeThrough(HWND hwnd) {
+    LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    if (exStyle & WS_EX_TRANSPARENT) {
+        return true;
+    }
+    if (!(exStyle & WS_EX_LAYERED)) {
+        return false;
+    }
+    COLORREF key;
+    BYTE alpha = 0;
+    DWORD flags = 0;
+    // Fails for a window drawn with UpdateLayeredWindow (per-pixel alpha).
+    if (!GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags)) {
+        return true;
+    }
+    return (flags & LWA_COLORKEY) || ((flags & LWA_ALPHA) && alpha < 250);
+}
+
 // The window's picture as it looks now, cropped to its visible frame.
-// Null if the app doesn't answer or the picture came out empty.
+// Null if the app doesn't answer, the window is see-through or tiny, or
+// the picture came out empty.
 std::shared_ptr<WindowImage> CaptureWindow(HWND hwnd) {
     RECT windowRect;
     if (!GetWindowRect(hwnd, &windowRect)) {
@@ -1281,7 +1305,19 @@ std::shared_ptr<WindowImage> CaptureWindow(HWND hwnd) {
     }
     int width = windowRect.right - windowRect.left;
     int height = windowRect.bottom - windowRect.top;
-    if (width <= 0 || height <= 0 || width > 8192 || height > 8192) {
+    WCHAR className[64] = L"";
+    GetClassNameW(hwnd, className, ARRAYSIZE(className));
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (!dpi) {
+        dpi = 96;
+    }
+    // Real app windows are bigger than this; thin ones are edges, glows
+    // or bars, which would show as dark lines pouring down.
+    int minSize = MulDiv(80, dpi, 96);
+    if (width < minSize || height < minSize || width > 8192 ||
+        height > 8192 || IsSeeThrough(hwnd)) {
+        Wh_Log(L"Genie: no picture for %s (%dx%d, see-through: %d)",
+               className, width, height, IsSeeThrough(hwnd) ? 1 : 0);
         return nullptr;
     }
     // PrintWindow waits for the app; skip one that isn't answering.
@@ -1342,10 +1378,14 @@ std::shared_ptr<WindowImage> CaptureWindow(HWND hwnd) {
         // Some apps print nothing; a black window pouring into the
         // taskbar would look broken, so don't animate those.
         if (lit < image->pixels.size() / 100) {
+            Wh_Log(L"Genie: picture of %s came out empty", className);
             image.reset();
-        } else if (IsWindows11() && !IsZoomed(hwnd)) {
-            UINT dpi = GetDpiForWindow(hwnd);
-            RoundCorners(*image, MulDiv(8, dpi ? dpi : 96, 96));
+        } else {
+            Wh_Log(L"Genie: picture of %s (%dx%d)", className, image->width,
+                   image->height);
+            if (IsWindows11() && !IsZoomed(hwnd)) {
+                RoundCorners(*image, MulDiv(8, dpi, 96));
+            }
         }
     }
     SelectObject(memoryDc, previous);
