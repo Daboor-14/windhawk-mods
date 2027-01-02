@@ -1231,21 +1231,65 @@ bool GetTaskbarButtonRect(HWND hwnd, HMONITOR monitor, RECT* button) {
         EnumChildWindows(tray, CollectTaskSwProc, (LPARAM)&targets);
         targets.push_back(tray);
         for (HWND target : targets) {
+            // The reply is the rectangle filled in; the return value
+            // isn't always set, so it isn't relied on.
             SHELLHOOKINFO info{hwnd, {}};
             DWORD_PTR result = 0;
             if (!SendMessageTimeoutW(target, shellHookMessage,
                                      HSHELL_GETMINRECT, (LPARAM)&info,
-                                     SMTO_ABORTIFHUNG, 100, &result) ||
-                !result) {
+                                     SMTO_ABORTIFHUNG, 100, &result)) {
                 continue;
             }
             const RECT& rc = info.rc;
             int width = rc.right - rc.left;
             int height = rc.bottom - rc.top;
+            WCHAR className[32] = L"";
+            GetClassNameW(target, className, ARRAYSIZE(className));
+            Wh_Log(L"Genie: %s says %ld,%ld-%ld,%ld (returned %d)",
+                   className, rc.left, rc.top, rc.right, rc.bottom,
+                   (int)result);
             if (width > 0 && height > 0 && width < 600 && height < 600) {
                 *button = rc;
                 return true;
             }
+        }
+    }
+    return false;
+}
+
+// The taskbar on this monitor, if it's shown along the top or bottom.
+// Its window can be taller than what's drawn (a floating taskbar), but
+// its middle is still the middle of the bar.
+bool GetTaskbarRect(HMONITOR monitor, RECT* bar) {
+    MONITORINFO info{sizeof(info)};
+    GetMonitorInfoW(monitor, &info);
+    const RECT& mon = info.rcMonitor;
+    auto check = [&](HWND tray) {
+        RECT rect, visible;
+        if (!tray || !IsWindowVisible(tray) || !GetWindowRect(tray, &rect) ||
+            MonitorFromWindow(tray, MONITOR_DEFAULTTONULL) != monitor ||
+            !IntersectRect(&visible, &rect, &mon)) {
+            return false;
+        }
+        int height = visible.bottom - visible.top;
+        int width = visible.right - visible.left;
+        // Only a horizontal bar that's on screen (not auto-hidden away).
+        if (width < height || height < 8 ||
+            height > (mon.bottom - mon.top) / 4) {
+            return false;
+        }
+        *bar = visible;
+        return true;
+    };
+    if (check(FindWindowW(L"Shell_TrayWnd", nullptr))) {
+        return true;
+    }
+    HWND secondary = nullptr;
+    while ((secondary = FindWindowExW(nullptr, secondary,
+                                      L"Shell_SecondaryTrayWnd",
+                                      nullptr)) != nullptr) {
+        if (check(secondary)) {
+            return true;
         }
     }
     return false;
@@ -1263,14 +1307,21 @@ GenieTarget GetGenieTarget(HWND hwnd, const RECT& rect) {
         dpi = 96;
     }
     double iconWidth = MulDiv(44, dpi, 96);
-    if (work.top > mon.top && work.bottom >= mon.bottom) {
+    RECT bar;
+    if (GetTaskbarRect(monitor, &bar)) {
+        // The taskbar as it is on screen (floating, auto-hiding or
+        // restyled ones don't show in the work area).
+        double middle = (bar.top + bar.bottom) / 2.0;
+        target.up = middle < (mon.top + mon.bottom) / 2.0;
+        target.edge = middle;
+    } else if (work.top > mon.top && work.bottom >= mon.bottom) {
         target.up = true;
         target.edge = (mon.top + work.top) / 2.0;
     } else {
         target.up = false;
         target.edge = work.bottom < mon.bottom
                           ? (work.bottom + mon.bottom) / 2.0
-                          : mon.bottom;
+                          : mon.bottom - MulDiv(24, dpi, 96);
     }
 
     // Into the app's own taskbar button, when the taskbar says where it
