@@ -1188,6 +1188,69 @@ struct GenieTarget {
     bool up;      // taskbar at the top
 };
 
+BOOL CALLBACK CollectTaskSwProc(HWND hwnd, LPARAM lParam) {
+    WCHAR className[32];
+    if (GetClassNameW(hwnd, className, ARRAYSIZE(className)) &&
+        _wcsicmp(className, L"MSTaskSwWClass") == 0) {
+        ((std::vector<HWND>*)lParam)->push_back(hwnd);
+    }
+    return TRUE;
+}
+
+// Where the window's taskbar button is, in screen pixels. Asks the
+// taskbar the way Windows does for its own minimize animation: the
+// shell hook's HSHELL_GETMINRECT, answered by the task band with the
+// button's rectangle. We run inside Explorer, so the reply can be
+// written straight into our struct. The taskbar on the window's own
+// monitor is asked first.
+bool GetTaskbarButtonRect(HWND hwnd, HMONITOR monitor, RECT* button) {
+    static UINT shellHookMessage = RegisterWindowMessageW(L"SHELLHOOK");
+    if (!shellHookMessage) {
+        return false;
+    }
+    std::vector<HWND> trays;
+    if (HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        trays.push_back(primary);
+    }
+    HWND secondary = nullptr;
+    while ((secondary = FindWindowExW(nullptr, secondary,
+                                      L"Shell_SecondaryTrayWnd",
+                                      nullptr)) != nullptr) {
+        trays.push_back(secondary);
+    }
+    std::stable_partition(trays.begin(), trays.end(), [monitor](HWND tray) {
+        return MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST) == monitor;
+    });
+    for (HWND tray : trays) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(tray, &pid);
+        if (pid != GetCurrentProcessId()) {
+            continue;  // the reply would be written in another process
+        }
+        std::vector<HWND> targets;
+        EnumChildWindows(tray, CollectTaskSwProc, (LPARAM)&targets);
+        targets.push_back(tray);
+        for (HWND target : targets) {
+            SHELLHOOKINFO info{hwnd, {}};
+            DWORD_PTR result = 0;
+            if (!SendMessageTimeoutW(target, shellHookMessage,
+                                     HSHELL_GETMINRECT, (LPARAM)&info,
+                                     SMTO_ABORTIFHUNG, 100, &result) ||
+                !result) {
+                continue;
+            }
+            const RECT& rc = info.rc;
+            int width = rc.right - rc.left;
+            int height = rc.bottom - rc.top;
+            if (width > 0 && height > 0 && width < 600 && height < 600) {
+                *button = rc;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 GenieTarget GetGenieTarget(HWND hwnd, const RECT& rect) {
     GenieTarget target{};
     HMONITOR monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
@@ -1200,12 +1263,6 @@ GenieTarget GetGenieTarget(HWND hwnd, const RECT& rect) {
         dpi = 96;
     }
     double iconWidth = MulDiv(44, dpi, 96);
-    double monCenter = (mon.left + mon.right) / 2.0;
-    double winCenter = (rect.left + rect.right) / 2.0;
-    double center = monCenter + (winCenter - monCenter) * 0.4;
-    center = std::clamp(center, mon.left + iconWidth, mon.right - iconWidth);
-    target.iconLeft = center - iconWidth / 2;
-    target.iconRight = center + iconWidth / 2;
     if (work.top > mon.top && work.bottom >= mon.bottom) {
         target.up = true;
         target.edge = (mon.top + work.top) / 2.0;
@@ -1215,6 +1272,35 @@ GenieTarget GetGenieTarget(HWND hwnd, const RECT& rect) {
                           ? (work.bottom + mon.bottom) / 2.0
                           : mon.bottom;
     }
+
+    // Into the app's own taskbar button, when the taskbar says where it
+    // is. A taskbar on the left or right can't be poured into sideways,
+    // so there the old guess is used.
+    RECT button;
+    bool toButton = GetTaskbarButtonRect(hwnd, monitor, &button) &&
+                    button.right > work.left && button.left < work.right;
+    double center;
+    if (toButton) {
+        center = (button.left + button.right) / 2.0;
+        iconWidth = std::clamp((button.right - button.left) * 0.8,
+                               iconWidth * 0.5, iconWidth);
+        double middle = (button.top + button.bottom) / 2.0;
+        // An auto-hidden taskbar's buttons can be past the screen edge.
+        target.edge =
+            std::clamp(middle, (double)mon.top, (double)mon.bottom);
+        target.up = middle < (mon.top + mon.bottom) / 2.0;
+        Wh_Log(L"Genie: taskbar button at %ld,%ld-%ld,%ld", button.left,
+               button.top, button.right, button.bottom);
+    } else {
+        double monCenter = (mon.left + mon.right) / 2.0;
+        double winCenter = (rect.left + rect.right) / 2.0;
+        center = monCenter + (winCenter - monCenter) * 0.4;
+        Wh_Log(L"Genie: no taskbar button to aim at");
+    }
+    center = std::clamp(center, mon.left + iconWidth / 2,
+                        mon.right - iconWidth / 2);
+    target.iconLeft = center - iconWidth / 2;
+    target.iconRight = center + iconWidth / 2;
     return target;
 }
 
