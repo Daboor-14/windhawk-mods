@@ -7,7 +7,7 @@
 // @github          https://github.com/Daboor-14
 // @include         explorer.exe
 // @license         MIT
-// @compilerOptions -lcomctl32 -lshell32 -ldwmapi -ladvapi32 -lgdi32 -ld3d11 -ldxgi -ld2d1 -ldcomp
+// @compilerOptions -lcomctl32 -lshell32 -ldwmapi -ladvapi32 -lgdi32 -ld3d11 -ldxgi -ld2d1 -ldcomp -lole32 -loleaut32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -163,6 +163,8 @@ Each extra has its own setting and is off by default.
 #include <dcomp.h>
 #include <dxgi1_3.h>
 #include <shellapi.h>
+#include <propsys.h>
+#include <uiautomation.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1295,7 +1297,222 @@ bool GetTaskbarRect(HMONITOR monitor, RECT* bar) {
     return false;
 }
 
-GenieTarget GetGenieTarget(HWND hwnd, const RECT& rect) {
+// A taskbar button as it's drawn on screen, read through UI Automation:
+// on Windows 11 the visible buttons are XAML, and only they know where
+// they really are (the legacy task band can answer for a layout that
+// isn't the one shown, e.g. with a restyled or floating taskbar).
+struct TaskbarButton {
+    std::wstring appId;  // AutomationId without its "Appid: " prefix
+    std::wstring name;
+    RECT rect;
+};
+
+template <typename T>
+struct ComPtr {
+    T* p = nullptr;
+    ComPtr() = default;
+    ComPtr(const ComPtr&) = delete;
+    ComPtr& operator=(const ComPtr&) = delete;
+    ~ComPtr() {
+        if (p) {
+            p->Release();
+        }
+    }
+    T** put() { return &p; }
+    T* operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+
+std::wstring TakeBstr(BSTR bstr) {
+    std::wstring result = bstr ? bstr : L"";
+    if (bstr) {
+        SysFreeString(bstr);
+    }
+    return result;
+}
+
+std::vector<TaskbarButton> ReadTaskbarButtons() {
+    std::vector<TaskbarButton> buttons;
+    HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    {
+        // CLSID_CUIAutomation
+        static const CLSID kCUIAutomation = {
+            0xff48dba4, 0x60ef, 0x4201,
+            {0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e}};
+        ComPtr<IUIAutomation> automation;
+        if (SUCCEEDED(CoCreateInstance(kCUIAutomation, nullptr,
+                                       CLSCTX_INPROC_SERVER,
+                                       __uuidof(IUIAutomation),
+                                       (void**)automation.put()))) {
+            ComPtr<IUIAutomation2> automation2;
+            if (SUCCEEDED(automation->QueryInterface(
+                    __uuidof(IUIAutomation2), (void**)automation2.put()))) {
+                automation2->put_ConnectionTimeout(300);
+                automation2->put_TransactionTimeout(300);
+            }
+            VARIANT className;
+            VariantInit(&className);
+            className.vt = VT_BSTR;
+            className.bstrVal =
+                SysAllocString(L"Taskbar.TaskListButtonAutomationPeer");
+            ComPtr<IUIAutomationCondition> condition;
+            automation->CreatePropertyCondition(UIA_ClassNamePropertyId,
+                                                className, condition.put());
+            VariantClear(&className);
+
+            std::vector<HWND> trays;
+            if (HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+                trays.push_back(primary);
+            }
+            HWND secondary = nullptr;
+            while ((secondary = FindWindowExW(nullptr, secondary,
+                                              L"Shell_SecondaryTrayWnd",
+                                              nullptr)) != nullptr) {
+                trays.push_back(secondary);
+            }
+            for (HWND tray : trays) {
+                ComPtr<IUIAutomationElement> root;
+                ComPtr<IUIAutomationElementArray> found;
+                if (!condition ||
+                    FAILED(automation->ElementFromHandle(tray, root.put())) ||
+                    !root ||
+                    FAILED(root->FindAll(TreeScope_Descendants, condition.p,
+                                         found.put())) ||
+                    !found) {
+                    continue;
+                }
+                int count = 0;
+                found->get_Length(&count);
+                for (int i = 0; i < count; i++) {
+                    ComPtr<IUIAutomationElement> element;
+                    if (FAILED(found->GetElement(i, element.put())) ||
+                        !element) {
+                        continue;
+                    }
+                    TaskbarButton button{};
+                    BSTR text = nullptr;
+                    element->get_CurrentAutomationId(&text);
+                    button.appId = TakeBstr(text);
+                    text = nullptr;
+                    element->get_CurrentName(&text);
+                    button.name = TakeBstr(text);
+                    if (FAILED(element->get_CurrentBoundingRectangle(
+                            &button.rect)) ||
+                        IsRectEmpty(&button.rect)) {
+                        continue;
+                    }
+                    if (_wcsnicmp(button.appId.c_str(), L"Appid: ", 7) == 0) {
+                        button.appId.erase(0, 7);
+                    }
+                    buttons.push_back(std::move(button));
+                }
+            }
+        }
+    }
+    if (SUCCEEDED(init)) {
+        CoUninitialize();
+    }
+    return buttons;
+}
+
+// The app ID the taskbar groups a window under, if the window sets one
+// (most don't: then the taskbar goes by the program file).
+std::wstring GetWindowAppId(HWND hwnd) {
+    // PKEY_AppUserModel_ID
+    static const PROPERTYKEY kAppUserModelId = {
+        {0x9F4C2855, 0x9F79, 0x4B39,
+         {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+        5};
+    std::wstring result;
+    IPropertyStore* store = nullptr;
+    if (SUCCEEDED(SHGetPropertyStoreForWindow(hwnd, __uuidof(IPropertyStore),
+                                              (void**)&store)) &&
+        store) {
+        PROPVARIANT value;
+        PropVariantInit(&value);
+        if (SUCCEEDED(store->GetValue(kAppUserModelId, &value)) &&
+            value.vt == VT_LPWSTR && value.pwszVal) {
+            result = value.pwszVal;
+        }
+        PropVariantClear(&value);
+        store->Release();
+    }
+    return result;
+}
+
+std::wstring GetWindowExePath(HWND hwnd) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    std::wstring result;
+    if (HANDLE process =
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        WCHAR path[MAX_PATH];
+        DWORD size = ARRAYSIZE(path);
+        if (QueryFullProcessImageNameW(process, 0, path, &size)) {
+            result.assign(path, size);
+        }
+        CloseHandle(process);
+    }
+    return result;
+}
+
+bool EndsWithNoCase(const std::wstring& text, const std::wstring& end) {
+    return text.size() >= end.size() &&
+           _wcsicmp(text.c_str() + text.size() - end.size(), end.c_str()) ==
+               0;
+}
+
+// The window's own button: the one with its app ID, or else the one for
+// its program file (the taskbar's IDs for those end in the file's path,
+// like "{known folder}\Google\Chrome\Application\chrome.exe").
+// Among several (buttons not combined), the one named after the window.
+bool FindWindowButton(HWND hwnd, const std::vector<TaskbarButton>& buttons,
+                      RECT* rect) {
+    if (buttons.empty()) {
+        return false;
+    }
+    std::wstring appId = GetWindowAppId(hwnd);
+    std::wstring exePath = GetWindowExePath(hwnd);
+    std::wstring exeName;
+    size_t slash = exePath.find_last_of(L'\\');
+    if (slash != std::wstring::npos) {
+        exeName = exePath.substr(slash);  // with the backslash
+    }
+    WCHAR title[256] = L"";
+    GetWindowTextW(hwnd, title, ARRAYSIZE(title));
+
+    const TaskbarButton* best = nullptr;
+    int bestScore = 0;
+    for (const TaskbarButton& button : buttons) {
+        int score = 0;
+        if (!appId.empty() && _wcsicmp(button.appId.c_str(), appId.c_str()) == 0) {
+            score = 4;
+        } else if (!exePath.empty() &&
+                   (_wcsicmp(button.appId.c_str(), exePath.c_str()) == 0 ||
+                    (!exeName.empty() && EndsWithNoCase(button.appId, exeName)))) {
+            score = 2;
+        }
+        if (score && title[0] && wcsstr(button.name.c_str(), title)) {
+            score++;
+        }
+        if (score > bestScore) {
+            best = &button;
+            bestScore = score;
+        }
+    }
+    if (!best) {
+        Wh_Log(L"Genie: no button matches app ID '%s' or %s",
+               appId.c_str(), exeName.c_str());
+        return false;
+    }
+    *rect = best->rect;
+    Wh_Log(L"Genie: button '%s' (%s)", best->name.c_str(),
+           best->appId.c_str());
+    return true;
+}
+
+GenieTarget GetGenieTarget(HWND hwnd, const RECT& rect,
+                           const std::vector<TaskbarButton>& buttons) {
     GenieTarget target{};
     HMONITOR monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{sizeof(info)};
@@ -1328,7 +1545,8 @@ GenieTarget GetGenieTarget(HWND hwnd, const RECT& rect) {
     // is. A taskbar on the left or right can't be poured into sideways,
     // so there the old guess is used.
     RECT button;
-    bool toButton = GetTaskbarButtonRect(hwnd, monitor, &button) &&
+    bool toButton = (FindWindowButton(hwnd, buttons, &button) ||
+                     GetTaskbarButtonRect(hwnd, monitor, &button)) &&
                     button.right > work.left && button.left < work.right;
     double center;
     if (toButton) {
@@ -1869,6 +2087,10 @@ void GenieWindows(std::vector<GenieMove> moves, bool in) {
         RECT frame;
         GenieTarget target;
     };
+    ULONGLONG readStart = GetTickCount64();
+    std::vector<TaskbarButton> buttons = ReadTaskbarButtons();
+    Wh_Log(L"Genie: %zu taskbar buttons read in %llu ms", buttons.size(),
+           GetTickCount64() - readStart);
     std::vector<Item> items;
     for (const GenieMove& move : moves) {
         if (!move.image) {
@@ -1884,7 +2106,7 @@ void GenieWindows(std::vector<GenieMove> moves, bool in) {
         frame.right = frame.left + move.image->width;
         frame.bottom = frame.top + move.image->height;
         items.push_back({move.image.get(), bitmap, frame,
-                         GetGenieTarget(move.hwnd, move.window)});
+                         GetGenieTarget(move.hwnd, move.window, buttons)});
     }
 
     bool ok = true;
